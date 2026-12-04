@@ -13,6 +13,7 @@ class PgnReader {
 public:
     PgnReader(std::istream& input, PgnEncoding encoding, std::stop_token stop);
     [[nodiscard]] std::optional<Game> next();
+    [[nodiscard]] std::uint64_t bytes_read() const noexcept { return bytes_buffered_ - end_ + cursor_; }
 
 private:
     [[nodiscard]] int peek();
@@ -31,10 +32,12 @@ private:
     std::size_t cursor_ = 0;
     std::size_t end_ = 0;
     std::size_t game_bytes_ = 0;
+    std::uint64_t bytes_buffered_ = 0;
     bool start_of_line_ = true;
     bool eof_ = false;
 };
 
 void write_pgn(std::ostream& output, const Game& game);
+void resolve_moves(Game& game);
 
 }

@@ -3,6 +3,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <filesystem>
+#include <array>
 #include <fstream>
 #include <iterator>
 #include <random>
@@ -88,7 +89,7 @@ TEST_CASE("Failed or cancelled imports leave the destination unpublished")
         std::istringstream bad("[Event \"ok\"]\n1.e4 *\n[Event \"bad\"]\n1.e5 *");
         const auto result = chesscore::import_pgn(bad, destination);
         REQUIRE_FALSE(result);
-        REQUIRE(result.error().find("1 complete games") != std::string::npos);
+        REQUIRE(result.error().find("game 2") != std::string::npos);
     }
     SECTION("A truncated game") {
         std::istringstream bad("1.e4 (1.d4)");
@@ -134,4 +135,37 @@ TEST_CASE("Mixed encoding preserves valid UTF-8 and converts isolated Windows-12
     std::ostringstream normalized;
     REQUIRE(chesscore::export_pgn(database, normalized) == 1);
     REQUIRE(normalized.str().find("Café — Finale") != std::string::npos);
+}
+
+TEST_CASE("Clipbase snapshots preserve import order and support paged headers")
+{
+    Area area;
+    const auto first = area.path / "first.ocdb";
+    const auto second = area.path / "second.ocdb";
+    std::ostringstream corpus;
+    for (unsigned i = 0; i < 600; ++i) {
+        corpus << "[White \"Player " << i << "\"]\n1.e4 e5 *\n\n";
+    }
+    std::istringstream pgn(corpus.str());
+    std::vector<chesscore::ImportProgress> progress;
+    REQUIRE(chesscore::import_pgn(pgn, first, chesscore::PgnEncoding::utf8, {},
+        [&](chesscore::ImportProgress value) { progress.push_back(value); }) == 600);
+    REQUIRE(progress.size() > 1);
+    REQUIRE(progress.back().games == 600);
+    REQUIRE(progress.back().bytes == corpus.str().size());
+    REQUIRE(progress.front().games < progress.back().games);
+
+    std::istringstream later("[White \"Last player\"]\n1.d4 *\n");
+    REQUIRE(chesscore::import_pgn(later, second) == 1);
+    const std::array sources{first, second};
+    const auto saved = area.path / "saved.ocdb";
+    REQUIRE(chesscore::save_databases(sources, saved) == 601);
+    const auto page = chesscore::game_headers(saved, 599, 200);
+    REQUIRE(page);
+    REQUIRE(page->size() == 2);
+    REQUIRE(page->at(0).white == "Player 599");
+    REQUIRE(page->at(1).white == "Last player");
+    const auto exportPath = area.path / "saved.pgn";
+    REQUIRE(chesscore::export_databases(sources, exportPath) == 601);
+    REQUIRE_FALSE(chesscore::export_databases(sources, exportPath));
 }

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <stdexcept>
 
 namespace chesscore::detail {
@@ -42,8 +43,14 @@ Replay::Replay(const Tags& tags)
 {
     const auto variant = tag(tags, "Variant");
     const auto fen = tag(tags, "FEN");
-    const bool chess960 = variant == "Chess960" || variant == "Fischerandom" || variant == "Fischer Random";
-    if (!variant.empty() && variant != "Standard" && variant != "Chess" && !chess960) {
+    std::string normalized;
+    for (const unsigned char c : variant) {
+        if (c != ' ' && c != '-' && c != '_') {
+            normalized += static_cast<char>(std::tolower(c));
+        }
+    }
+    const bool chess960 = normalized == "chess960" || normalized == "fischerandom" || normalized == "fischerrandom" || normalized == "frc";
+    if (!normalized.empty() && normalized != "standard" && normalized != "chess" && !chess960) {
         throw std::runtime_error("unsupported Variant: " + std::string(variant));
     }
     if (fen.empty() && (chess960 || tag(tags, "SetUp") == "1")) {

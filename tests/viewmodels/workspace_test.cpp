@@ -1,4 +1,6 @@
 #include <ocdb/workspace_view_model.hpp>
+#include <ocdb/book_view_model.hpp>
+#include <ocdb/polyglot_process.hpp>
 
 #include <QCoreApplication>
 #include <QEventLoop>
@@ -21,7 +23,7 @@ TEST_CASE("Workspace forwards requests for each main window")
 {
     ocdb::WorkspaceViewModel viewModel;
     using Window = ocdb::WorkspaceViewModel::Window;
-    const std::vector expected{Window::Databases, Window::Database, Window::Board, Window::EngineTournaments};
+    const std::vector expected{Window::Databases, Window::Database, Window::Board, Window::EngineTournaments, Window::OpeningBooks};
     std::vector<Window> requests;
     QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::windowRequested, &viewModel,
         [&requests](Window window) { requests.push_back(window); });
@@ -34,6 +36,55 @@ TEST_CASE("Workspace forwards requests for each main window")
     REQUIRE_FALSE(viewModel.version().isEmpty());
 }
 
+TEST_CASE("Configured Windows Polyglot builds a book through the process service")
+{
+    const auto executable = qEnvironmentVariable("OCDB_TEST_POLYGLOT");
+    if (executable.isEmpty()) {
+        SKIP("Set OCDB_TEST_POLYGLOT to run the external-tool integration check.");
+    }
+    QTemporaryDir directory(QStringLiteral("ocdb-polyglot-XXXXXX"));
+    REQUIRE(directory.isValid());
+    const auto path = directory.filePath(QStringLiteral("Café.pgn"));
+    const auto book = directory.filePath(QStringLiteral("book.bin"));
+    QFile pgn(path);
+    REQUIRE(pgn.open(QIODevice::WriteOnly));
+    REQUIRE(pgn.write("[Event \"Smoke\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0\n\n") > 0);
+    pgn.close();
+
+    QEventLoop loop;
+    QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+    bool ok = false;
+    QString message;
+    ocdb::services::PolyglotProcess process;
+    QObject::connect(&process, &ocdb::services::PolyglotProcess::finished, &loop,
+        [&](bool success, const QString& status, const QString&) { ok = success; message = status; loop.quit(); });
+    process.build(executable, path, book, 8);
+    loop.exec();
+    INFO(message.toStdString());
+    REQUIRE(ok);
+    REQUIRE(QFile::exists(book));
+
+    ocdb::BookViewModel books;
+    QList<ocdb::BookMoveRow> moves;
+    QObject::connect(&books, &ocdb::BookViewModel::positionReady, &loop,
+        [&](const QString&, const QString&, quint64, const QList<ocdb::BookMoveRow>& data) { moves = data; loop.quit(); });
+    books.lookup(book, {});
+    loop.exec();
+    REQUIRE(moves.size() == 1);
+    REQUIRE(moves.front().san == QStringLiteral("e4"));
+
+    bool exported = false;
+    const auto survey = directory.filePath(QStringLiteral("survey.pgn"));
+    QObject::connect(&books, &ocdb::BookViewModel::finished, &loop,
+        [&](bool success, const QString&) { exported = success; loop.quit(); });
+    books.exportSurvey(book, {}, survey, 8);
+    loop.exec();
+    REQUIRE(exported);
+    QFile surveyFile(survey);
+    REQUIRE(surveyFile.open(QIODevice::ReadOnly));
+    REQUIRE(surveyFile.readAll().contains("1. e4 {Weight"));
+}
+
 TEST_CASE("Workspace imports a PGN off the GUI thread and reports the result")
 {
     QTemporaryDir directory(QStringLiteral("ocdb-viewmodel-XXXXXX"));
@@ -42,7 +93,7 @@ TEST_CASE("Workspace imports a PGN off the GUI thread and reports the result")
     const auto databasePath = directory.filePath(QStringLiteral("Café.ocdb"));
     QFile source(pgnPath);
     REQUIRE(source.open(QIODevice::WriteOnly));
-    REQUIRE(source.write("1.e4 e5 *\n") == 10);
+    REQUIRE(source.write("[White \"Clipbase player\"]\n1.e4 e5 *\n") > 0);
     source.close();
 
     QEventLoop loop;
@@ -55,11 +106,27 @@ TEST_CASE("Workspace imports a PGN off the GUI thread and reports the result")
         ok = success;
         loop.quit();
     });
-    model.importPgn(pgnPath, databasePath, ocdb::WorkspaceViewModel::PgnTextEncoding::utf8);
+    model.importToClipbase(pgnPath, ocdb::WorkspaceViewModel::PgnTextEncoding::utf8);
     REQUIRE(model.importing());
     loop.exec();
     REQUIRE(finished);
     REQUIRE(ok);
     REQUIRE_FALSE(model.importing());
+    REQUIRE(model.clipbaseGames() == 1);
+
+    QList<QStringList> rows;
+    QObject::connect(&model, &ocdb::WorkspaceViewModel::clipbasePageReady, &loop,
+        [&](quint64, const QList<QStringList>& result, const QString&) { rows = result; loop.quit(); });
+    model.loadClipbasePage(0);
+    loop.exec();
+    REQUIRE(rows.size() == 1);
+    REQUIRE(rows.front().front() == QStringLiteral("Clipbase player"));
+
+    bool saved = false;
+    QObject::connect(&model, &ocdb::WorkspaceViewModel::clipbaseOutputFinished, &loop,
+        [&](bool success, const QString&) { saved = success; loop.quit(); });
+    model.saveClipbase(databasePath);
+    loop.exec();
+    REQUIRE(saved);
     REQUIRE(QFile::exists(databasePath + QStringLiteral("/games.idx")));
 }

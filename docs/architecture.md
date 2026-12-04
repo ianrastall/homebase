@@ -11,7 +11,7 @@ Homebase brings the database, Board, and engine tournament workflows into one of
 | `cli` | `chesscore` | `ocdb-cli` for headless database operations and benchmarks |
 | `services` | `chesscore`, Qt Core | External process jobs and user-initiated Syzygy downloads |
 | `viewmodels` | `chesscore`, Qt Core and Gui | QObject state and commands, item models, and undo |
-| `app` | `viewmodels`, `services`, Qt Widgets and Svg, Qt ADS | Four independent top-level dark desktop windows |
+| `app` | `viewmodels`, `services`, Qt Widgets and Svg, Qt ADS | Five independent top-level dark desktop windows |
 
 The desktop links the C++ model through the view models. External consumers use the C ABI. Core owns database file access, and services will own process launch. Disk I/O and long jobs will run off the GUI thread. The format and ABI are independently versioned.
 
@@ -19,18 +19,19 @@ The supported desktop platform is Windows 10 version 1809 or later and Windows 1
 
 ## Workspace
 
-- **Databases** is the session entry point for locations, databases, and running jobs.
-- **Database** will show one open database with Games, Players, Tournaments, and a docked game preview.
+- **Databases** is the session entry point for locations, Clipbase, and running jobs.
+- **Clipbase** is the temporary binary database workspace. Imported batches retain source order and the games list reads bounded pages. Save combines batches into a new database without replaying moves. Export produces PGN from all current batches.
 - **Board** will show one game with docked notation, annotation, engine analysis, and opening reference panels.
 - **Engine Tournaments** will run fastchess as a child process. Its events drive the live view and completed PGNs feed the ordinary importer. Selected tournament games use the same Board window. Ordo rates the stored results.
+- **Opening Books** looks up standard Polyglot positions by key and traverses book moves for PGN survey export. Services run Polyglot's `make-book` command through `QProcess` and publish the result only when the tool succeeds.
 
-The Phase 1 navigation opens one shell of each type. Database and Board windows will become keyed to the open database and game as their data workflows arrive. The dark Fusion palette and dock styling are application-wide.
+Navigation opens one shell of each type. Saved databases and Board windows will become keyed to the open database and game as their data workflows arrive. The dark Fusion palette and dock styling are application-wide.
 
 ## Storage and engines
 
 An `.ocdb` database will contain memory-mapped indexes and append-only game and name data. Keep fixed-width searchable header fields separate from variable-length game bodies. Benchmark an explicit two-byte move encoding against a legal-move ordinal encoding before freezing the format. Preserve Chess960, custom starting positions, variations, comments, NAGs, markers, and additional PGN tags. Use a write-ahead journal and commit generations for recovery.
 
-The first Phase 2 path streams PGN one game at a time. Homebase tokenizes PGN to retain NAGs, line comments, and result markers. The pinned chess-library handles SAN and legal move replay. Move records are two-byte little-endian words with explicit source, destination, and promotion or castling fields. Separate codes represent comments, variations, and ChessBase-style analysis null moves. En passant uses the replayed position. The index stores 64-bit body offsets and lengths, and the header stores a prototype version, game count, and body file size. Import writes a sibling `.importing` directory and publishes it after all files close successfully. Export restores chess content in normalized PGN form.
+The importer streams PGN through bounded batches. Homebase tokenizes PGN to retain NAGs, line comments, and result markers. The pinned chess-library handles SAN and legal move replay in parallel. Batches are serialized in source order, and progress reports committed batches and their input byte positions. Move records are two-byte little-endian words with explicit source, destination, and promotion or castling fields. Separate codes represent comments, variations, and ChessBase-style analysis null moves. En passant uses the replayed position. The index stores 64-bit body offsets and lengths, and the header stores a prototype version, game count, and body file size. Import writes a sibling `.importing` directory and publishes it after all files close successfully. Export restores chess content in normalized PGN form.
 
 Stockfish, fastchess, pgn-extract, and Ordo will run separately from the application. The shared local Syzygy directory will serve Board analysis and engine tournaments. The downloader will use background jobs with progress, cancellation, and verified completion. The Titania snapshot and its binary bundle are tracked separately from the desktop scaffold.
 

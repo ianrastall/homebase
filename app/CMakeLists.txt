@@ -25,6 +25,7 @@ qt_add_executable(app WIN32
     theme.cpp
     workspace.cpp
     windows.cpp
+    book_pane.cpp
 )
 set_target_properties(app PROPERTIES OUTPUT_NAME OpenChessDb)
 target_link_libraries(app PRIVATE

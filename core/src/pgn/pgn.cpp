@@ -23,7 +23,12 @@ bool is_digit(int c) noexcept
 
 bool is_delimiter(int c) noexcept
 {
-    return c == eof || is_space(c) || std::string_view("[]{}();$\"%").find(static_cast<char>(c)) != std::string_view::npos;
+    switch (c) {
+    case eof: case '[': case ']': case '{': case '}': case '(': case ')': case ';': case '$': case '"': case '%':
+        return true;
+    default:
+        return is_space(c);
+    }
 }
 
 bool is_square(std::string_view text) noexcept
@@ -109,14 +114,12 @@ void append_legacy_byte(std::string& output, unsigned value, bool windows1252)
 std::string utf8(std::string text, PgnEncoding encoding)
 {
     std::string converted;
-    if (encoding != PgnEncoding::utf8) {
-        converted.reserve(text.size());
-    }
     const std::string_view input(text);
     for (std::size_t i = 0; i < input.size();) {
-        const auto width = encoding == PgnEncoding::latin1 ? 0 : utf8_width(input.substr(i));
+        const auto byte = static_cast<unsigned char>(input[i]);
+        const auto width = encoding == PgnEncoding::latin1 ? (byte < 0x80 ? 1u : 0u) : utf8_width(input.substr(i));
         if (width != 0) {
-            if (encoding == PgnEncoding::mixed_utf8_windows1252) {
+            if (!converted.empty()) {
                 converted.append(input.substr(i, width));
             }
             i += width;
@@ -124,10 +127,15 @@ std::string utf8(std::string text, PgnEncoding encoding)
             if (encoding == PgnEncoding::utf8) {
                 throw std::runtime_error("invalid UTF-8 text; choose Latin-1 or mixed UTF-8/Windows-1252 if appropriate");
             }
-            append_legacy_byte(converted, static_cast<unsigned char>(input[i++]), encoding == PgnEncoding::mixed_utf8_windows1252);
+            if (converted.empty()) {
+                converted.reserve(input.size() + 8);
+                converted.append(input.substr(0, i));
+            }
+            append_legacy_byte(converted, byte, encoding == PgnEncoding::mixed_utf8_windows1252);
+            ++i;
         }
     }
-    return encoding == PgnEncoding::utf8 ? std::move(text) : std::move(converted);
+    return converted.empty() ? std::move(text) : std::move(converted);
 }
 
 std::optional<Result> parse_result(std::string_view text)
@@ -158,7 +166,7 @@ void add_event(Game& game, EventKind kind, std::uint16_t value = 0, std::string 
     game.events.push_back({kind, value, std::move(text)});
 }
 
-void play_san(Game& game, Replay& replay, std::string_view token)
+void read_san(Game& game, std::string_view token)
 {
     if (is_digit(token.front())) {
         const auto after_digits = std::ranges::find_if_not(token, is_digit);
@@ -178,13 +186,7 @@ void play_san(Game& game, Replay& replay, std::string_view token)
         if (!null_move && !is_san(san)) {
             throw std::runtime_error("unrecognized SAN: " + std::string(san));
         }
-        const auto move = null_move ? chess::Move(chess::Move::NULL_MOVE) : chess::uci::parseSan(replay.board(), san);
-        try {
-            replay.play(move);
-        } catch (const std::runtime_error&) {
-            throw std::runtime_error("illegal or unrecognized SAN: " + std::string(san));
-        }
-        add_event(game, EventKind::move, encode_move(move));
+        add_event(game, EventKind::move, 0, std::string(san));
     }
     if (annotation != std::string_view::npos) {
         add_event(game, EventKind::nag, symbolic_nag(token.substr(annotation)));
@@ -216,6 +218,7 @@ int PgnReader::peek()
         }
         cursor_ = 0;
         end_ = static_cast<std::size_t>(input_.gcount());
+        bytes_buffered_ += end_;
         eof_ = input_.eof();
     }
     return cursor_ == end_ ? eof : static_cast<unsigned char>(buffer_[cursor_]);
@@ -331,6 +334,8 @@ std::optional<Game> PgnReader::next()
         return std::nullopt;
     }
     Game game;
+    game.tags.reserve(12);
+    game.events.reserve(96);
     while (peek() == '[' || peek() == '{' || peek() == ';') {
         if (peek() == '[') {
             header(game.tags);
@@ -341,7 +346,7 @@ std::optional<Game> PgnReader::next()
         whitespace();
     }
 
-    Replay replay(game.tags);
+    std::size_t depth = 0;
     while (true) {
         whitespace();
         const int c = peek();
@@ -354,9 +359,14 @@ std::optional<Game> PgnReader::next()
         } else if (c == '(' || c == ')') {
             take();
             if (c == '(') {
-                replay.branch();
+                if (++depth > max_variation_depth) {
+                    throw std::runtime_error("PGN variation exceeds the nesting limit");
+                }
             } else {
-                replay.end_branch();
+                if (depth == 0) {
+                    throw std::runtime_error("unmatched variation end");
+                }
+                --depth;
             }
             add_event(game, c == '(' ? EventKind::branch : EventKind::end_branch);
         } else if (c == '$') {
@@ -376,7 +386,7 @@ std::optional<Game> PgnReader::next()
             const auto token = symbol();
             if (const auto result = parse_result(token)) {
                 const auto header_result = std::ranges::find(game.tags, "Result", &Tags::value_type::first);
-                if (replay.inside_variation() || (header_result != game.tags.end() && header_result->second != token)) {
+                if (depth != 0 || (header_result != game.tags.end() && header_result->second != token)) {
                     throw std::runtime_error("PGN result inside a variation or inconsistent with the Result tag");
                 }
                 if (header_result == game.tags.end()) {
@@ -386,7 +396,7 @@ std::optional<Game> PgnReader::next()
                 game.result_index = static_cast<std::uint32_t>(game.events.size());
                 break;
             }
-            play_san(game, replay, token);
+            read_san(game, token);
         }
     }
     whitespace();
@@ -396,6 +406,28 @@ std::optional<Game> PgnReader::next()
         whitespace();
     }
     return game;
+}
+
+void resolve_moves(Game& game)
+{
+    Replay replay(game.tags);
+    for (auto& event : game.events) {
+        if (event.kind == EventKind::branch) {
+            replay.branch();
+        } else if (event.kind == EventKind::end_branch) {
+            replay.end_branch();
+        } else if (event.kind == EventKind::move) {
+            const bool null_move = event.text == "Z0" || event.text == "--";
+            const auto move = null_move ? chess::Move(chess::Move::NULL_MOVE) : chess::uci::parseSan(replay.board(), event.text);
+            try {
+                replay.play(move);
+            } catch (const std::runtime_error&) {
+                throw std::runtime_error("illegal or unrecognized SAN: " + event.text);
+            }
+            event.value = encode_move(move);
+            event.text.clear();
+        }
+    }
 }
 
 void write_pgn(std::ostream& output, const Game& game)

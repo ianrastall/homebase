@@ -3,10 +3,14 @@
 #include "pgn/pgn.hpp"
 
 #include <array>
+#include <algorithm>
 #include <concepts>
+#include <deque>
 #include <fstream>
+#include <future>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 
 namespace chesscore {
 namespace {
@@ -94,7 +98,7 @@ void encode(const Game& game, std::string& body)
     }
 }
 
-Game decode(std::string_view body)
+Game decode(std::string_view body, bool headers_only = false)
 {
     Bytes bytes(body);
     const auto tag_count = bytes.integer<std::uint32_t>();
@@ -108,6 +112,9 @@ Game decode(std::string_view body)
     for (std::uint32_t i = 0; i < tag_count; ++i) {
         auto name = bytes.text();
         game.tags.emplace_back(std::move(name), bytes.text());
+    }
+    if (headers_only) {
+        return game;
     }
     while (!bytes.empty()) {
         if (game.events.size() == max_game_events) {
@@ -220,55 +227,284 @@ private:
     bool published_ = false;
 };
 
+class DatabaseWriter {
+public:
+    explicit DatabaseWriter(const fs::path& destination)
+        : directory_(destination), index_(create_file(directory_.path() / "games.idx")),
+          moves_(create_file(directory_.path() / "moves.dat")) {}
+
+    void append(std::string_view bodies, std::span<const std::uint64_t> sizes)
+    {
+        entries_.clear();
+        entries_.reserve(sizes.size() * index_record_size);
+        for (const auto length : sizes) {
+            append_integer(entries_, offset_);
+            append_integer(entries_, length);
+            offset_ += length;
+        }
+        write(index_, entries_);
+        write(moves_, bodies);
+        count_ += sizes.size();
+    }
+
+    std::uint64_t finish()
+    {
+        moves_.close();
+        index_.close();
+        std::string header(magic);
+        append_integer(header, format_version);
+        append_integer(header, count_);
+        append_integer(header, offset_);
+        auto header_file = create_file(directory_.path() / "header.bin");
+        write(header_file, header);
+        header_file.close();
+        directory_.publish();
+        return count_;
+    }
+
+    [[nodiscard]] std::uint64_t count() const noexcept { return count_; }
+
+private:
+    StagedDatabase directory_;
+    std::ofstream index_;
+    std::ofstream moves_;
+    std::string entries_;
+    std::uint64_t count_ = 0;
+    std::uint64_t offset_ = 0;
+};
+
+class DatabaseReader {
+public:
+    explicit DatabaseReader(const fs::path& directory)
+        : index_(open_file(directory / "games.idx")), moves_(open_file(directory / "moves.dat"))
+    {
+        auto header = open_file(directory / "header.bin");
+        std::array<char, magic.size() + sizeof(format_version) + 2 * sizeof(std::uint64_t)> header_bytes;
+        read(header, header_bytes.data(), header_bytes.size());
+        Bytes fields(std::string_view(header_bytes.data(), header_bytes.size()));
+        if (fields.read(magic.size()) != magic || fields.integer<std::uint32_t>() != format_version) {
+            throw std::runtime_error("unsupported OCDB prototype format");
+        }
+        count_ = fields.integer<std::uint64_t>();
+        moves_size_ = fields.integer<std::uint64_t>();
+        const auto index_size = fs::file_size(directory / "games.idx");
+        if (index_size % index_record_size != 0 || index_size / index_record_size != count_ ||
+            moves_size_ != fs::file_size(directory / "moves.dat")) {
+            throw std::runtime_error("database files disagree with the header");
+        }
+    }
+
+    [[nodiscard]] std::uint64_t count() const noexcept { return count_; }
+
+    void seek(std::uint64_t game)
+    {
+        if (game >= count_) {
+            throw std::runtime_error("game is outside the database");
+        }
+        index_.seekg(static_cast<std::streamoff>(game * index_record_size));
+        const auto [offset, length] = next_entry();
+        (void)length;
+        index_.seekg(static_cast<std::streamoff>(game * index_record_size));
+        moves_.seekg(static_cast<std::streamoff>(offset));
+        offset_ = offset;
+    }
+
+    void next(std::string& body)
+    {
+        const auto [offset, length] = next_entry();
+        if (offset != offset_) {
+            throw std::runtime_error("noncontiguous game body offset");
+        }
+        body.resize(static_cast<std::size_t>(length));
+        read(moves_, body.data(), body.size());
+        offset_ += length;
+    }
+
+    void finish() const
+    {
+        if (offset_ != moves_size_) {
+            throw std::runtime_error("unindexed bytes in moves.dat");
+        }
+    }
+
+private:
+    std::pair<std::uint64_t, std::uint64_t> next_entry()
+    {
+        std::array<char, index_record_size> entry;
+        read(index_, entry.data(), entry.size());
+        Bytes fields(std::string_view(entry.data(), entry.size()));
+        const auto offset = fields.integer<std::uint64_t>();
+        const auto length = fields.integer<std::uint64_t>();
+        if (offset > moves_size_ || length == 0 || length > max_game_bytes || length > moves_size_ - offset) {
+            throw std::runtime_error("invalid game body offset or length");
+        }
+        return {offset, length};
+    }
+
+    std::ifstream index_;
+    std::ifstream moves_;
+    std::uint64_t count_ = 0;
+    std::uint64_t moves_size_ = 0;
+    std::uint64_t offset_ = 0;
+};
+
+struct Batch {
+    std::string bodies;
+    std::vector<std::uint64_t> sizes;
+    std::uint64_t bytes_read = 0;
+};
+
+Batch encode_batch(std::vector<Game> games, std::uint64_t first, std::uint64_t bytes_read, std::stop_token stop)
+{
+    Batch batch;
+    batch.bytes_read = bytes_read;
+    batch.sizes.reserve(games.size());
+    std::string body;
+    for (auto& game : games) {
+        if (stop.stop_requested()) {
+            throw std::runtime_error("import cancelled");
+        }
+        try {
+            resolve_moves(game);
+            encode(game, body);
+        } catch (const std::exception& error) {
+            throw std::runtime_error("game " + std::to_string(first) + ": " + error.what());
+        }
+        batch.bodies.append(body);
+        batch.sizes.push_back(body.size());
+        ++first;
+    }
+    return batch;
+}
+
 }
 
 std::expected<std::uint64_t, std::string> import_pgn(
-    std::istream& input, const fs::path& destination, PgnEncoding encoding, std::stop_token stop)
+    std::istream& input, const fs::path& destination, PgnEncoding encoding, std::stop_token stop, const ImportObserver& observer)
 {
-    std::uint64_t count = 0;
+    std::uint64_t parsed = 0;
     try {
         if (!destination.has_filename()) {
             throw std::runtime_error("give the destination database directory a name");
         }
-        StagedDatabase database(destination);
-        auto index = create_file(database.path() / "games.idx");
-        auto moves = create_file(database.path() / "moves.dat");
-        PgnReader reader(input, encoding, stop);
-        std::string body;
-        std::string entry;
-        std::uint64_t offset = 0;
-        while (const auto game = reader.next()) {
-            if (stop.stop_requested()) {
-                throw std::runtime_error("import cancelled");
+        DatabaseWriter database(destination);
+        std::stop_source internal_stop;
+        std::stop_callback forward_stop(stop, [&internal_stop] { internal_stop.request_stop(); });
+        const auto work_stop = internal_stop.get_token();
+        PgnReader reader(input, encoding, work_stop);
+        const auto workers = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+        constexpr std::size_t batch_games = 256;
+        constexpr std::uint64_t batch_bytes = 2 * 1024 * 1024;
+        std::deque<std::future<Batch>> pending;
+        auto write_oldest = [&] {
+            auto batch = pending.front().get();
+            pending.pop_front();
+            database.append(batch.bodies, batch.sizes);
+            if (observer) {
+                observer({database.count(), batch.bytes_read});
             }
-            encode(*game, body);
-            entry.clear();
-            append_integer(entry, offset);
-            append_integer(entry, static_cast<std::uint64_t>(body.size()));
-            write(index, entry);
-            write(moves, body);
-            offset += body.size();
-            ++count;
+        };
+        try {
+            bool more = true;
+            while (more) {
+                std::vector<Game> games;
+                games.reserve(batch_games);
+                const auto first = parsed + 1;
+                const auto bytes_before = reader.bytes_read();
+                do {
+                    if (auto game = reader.next()) {
+                        games.push_back(std::move(*game));
+                        ++parsed;
+                    } else {
+                        more = false;
+                    }
+                } while (more && games.size() < batch_games && reader.bytes_read() - bytes_before < batch_bytes);
+                if (games.empty()) {
+                    break;
+                }
+                pending.push_back(std::async(std::launch::async, encode_batch, std::move(games), first, reader.bytes_read(), work_stop));
+                if (pending.size() >= workers) {
+                    write_oldest();
+                }
+            }
+            while (!pending.empty()) {
+                write_oldest();
+            }
+        } catch (...) {
+            internal_stop.request_stop();
+            throw;
         }
-        if (count == 0) {
+        if (parsed == 0) {
             throw std::runtime_error("input contains no PGN games");
         }
         if (stop.stop_requested()) {
             throw std::runtime_error("import cancelled");
         }
-        moves.close();
-        index.close();
-        std::string header(magic);
-        append_integer(header, format_version);
-        append_integer(header, count);
-        append_integer(header, offset);
-        auto header_file = create_file(database.path() / "header.bin");
-        write(header_file, header);
-        header_file.close();
-        database.publish();
-        return count;
+        return database.finish();
     } catch (const std::exception& error) {
-        return std::unexpected("import after " + std::to_string(count) + " complete games: " + error.what());
+        return std::unexpected("import after reading " + std::to_string(parsed) + " games: " + error.what());
+    }
+}
+
+std::expected<std::uint64_t, std::string> save_databases(
+    std::span<const fs::path> sources, const fs::path& destination, std::stop_token stop)
+{
+    try {
+        if (sources.empty() || !destination.has_filename()) {
+            throw std::runtime_error("select populated databases and a new destination");
+        }
+        DatabaseWriter output(destination);
+        for (const auto& source : sources) {
+            DatabaseReader input(source);
+            std::string body;
+            Batch batch;
+            for (std::uint64_t game = 0; game < input.count(); ++game) {
+                if (stop.stop_requested()) {
+                    throw std::runtime_error("save cancelled");
+                }
+                input.next(body);
+                batch.bodies.append(body);
+                batch.sizes.push_back(body.size());
+                if (batch.bodies.size() >= 2 * 1024 * 1024) {
+                    output.append(batch.bodies, batch.sizes);
+                    batch.bodies.clear();
+                    batch.sizes.clear();
+                }
+            }
+            input.finish();
+            output.append(batch.bodies, batch.sizes);
+        }
+        if (stop.stop_requested()) {
+            throw std::runtime_error("save cancelled");
+        }
+        return output.finish();
+    } catch (const std::exception& error) {
+        return std::unexpected(error.what());
+    }
+}
+
+std::expected<std::vector<GameHeaders>, std::string> game_headers(
+    const fs::path& database, std::uint64_t first, std::uint32_t limit)
+{
+    try {
+        DatabaseReader input(database);
+        std::vector<GameHeaders> rows;
+        if (first >= input.count() || limit == 0) {
+            return rows;
+        }
+        const auto count = std::min<std::uint64_t>(limit, input.count() - first);
+        rows.reserve(static_cast<std::size_t>(count));
+        input.seek(first);
+        std::string body;
+        for (std::uint64_t i = 0; i < count; ++i) {
+            input.next(body);
+            const auto game = decode(body, true);
+            rows.push_back({std::string(tag(game.tags, "White")), std::string(tag(game.tags, "Black")),
+                std::string(result_text(game.result)), std::string(tag(game.tags, "Event")), std::string(tag(game.tags, "Date"))});
+        }
+        return rows;
+    } catch (const std::exception& error) {
+        return std::unexpected(error.what());
     }
 }
 
@@ -276,48 +512,49 @@ std::expected<std::uint64_t, std::string> export_pgn(const fs::path& database, s
 {
     std::uint64_t count = 0;
     try {
-        auto header = open_file(database / "header.bin");
-        std::array<char, magic.size() + sizeof(format_version) + 2 * sizeof(std::uint64_t)> header_bytes;
-        read(header, header_bytes.data(), header_bytes.size());
-        Bytes fields(std::string_view(header_bytes.data(), header_bytes.size()));
-        if (fields.read(magic.size()) != magic || fields.integer<std::uint32_t>() != format_version) {
-            throw std::runtime_error("unsupported OCDB prototype format");
-        }
-        const auto expected_count = fields.integer<std::uint64_t>();
-        const auto moves_size = fields.integer<std::uint64_t>();
-        const auto index_size = fs::file_size(database / "games.idx");
-        if (index_size % index_record_size != 0 || index_size / index_record_size != expected_count ||
-            moves_size != fs::file_size(database / "moves.dat")) {
-            throw std::runtime_error("database files disagree with the header");
-        }
-        auto index = open_file(database / "games.idx");
-        auto moves = open_file(database / "moves.dat");
+        DatabaseReader input(database);
         std::string body;
-        std::array<char, index_record_size> entry;
-        std::uint64_t offset = 0;
-        while (count < expected_count) {
+        while (count < input.count()) {
             if (stop.stop_requested()) {
                 throw std::runtime_error("export cancelled");
             }
-            read(index, entry.data(), entry.size());
-            Bytes fields_for_game(std::string_view(entry.data(), entry.size()));
-            const auto game_offset = fields_for_game.integer<std::uint64_t>();
-            const auto length = fields_for_game.integer<std::uint64_t>();
-            if (game_offset != offset || length == 0 || length > max_game_bytes || length > moves_size - offset) {
-                throw std::runtime_error("invalid game body offset or length");
-            }
-            body.resize(static_cast<std::size_t>(length));
-            read(moves, body.data(), body.size());
+            input.next(body);
             write_pgn(output, decode(body));
-            offset += length;
             ++count;
         }
-        if (offset != moves_size) {
-            throw std::runtime_error("unindexed bytes in moves.dat");
-        }
+        input.finish();
         return count;
     } catch (const std::exception& error) {
         return std::unexpected("export after " + std::to_string(count) + " complete games: " + error.what());
+    }
+}
+
+std::expected<std::uint64_t, std::string> export_databases(
+    std::span<const fs::path> sources, const fs::path& destination, std::stop_token stop)
+{
+    bool created = false;
+    try {
+        if (sources.empty()) {
+            throw std::runtime_error("there are no games to export");
+        }
+        auto file = create_file(destination);
+        created = true;
+        std::uint64_t count = 0;
+        for (const auto& source : sources) {
+            const auto result = export_pgn(source, file, stop);
+            if (!result) {
+                throw std::runtime_error(result.error());
+            }
+            count += *result;
+        }
+        file.close();
+        return count;
+    } catch (const std::exception& error) {
+        if (created) {
+            std::error_code ignored;
+            fs::remove(destination, ignored);
+        }
+        return std::unexpected(error.what());
     }
 }
 

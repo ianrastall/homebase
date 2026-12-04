@@ -17,6 +17,7 @@ int main(int argc, char* argv[])
 #endif
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("Homebase"));
+    app.setOrganizationName(QStringLiteral("Homebase"));
 #ifdef Q_OS_WIN
     app.setWindowIcon(QIcon(QStringLiteral(":/resources/homebase.ico")));
 #endif
@@ -27,7 +28,7 @@ int main(int argc, char* argv[])
     QCommandLineParser arguments;
     arguments.addHelpOption();
     arguments.addVersionOption();
-    QCommandLineOption allWindows(QStringLiteral("show-all-windows"), QStringLiteral("Open all four workspace windows."));
+    QCommandLineOption allWindows(QStringLiteral("show-all-windows"), QStringLiteral("Open all workspace windows."));
     arguments.addOption(allWindows);
     QCommandLineOption smokeTest(QStringLiteral("smoke-test"));
     smokeTest.setFlags(QCommandLineOption::HiddenFromHelp);
@@ -41,6 +42,7 @@ int main(int argc, char* argv[])
         viewModel.openWindow(Window::Database);
         viewModel.openWindow(Window::Board);
         viewModel.openWindow(Window::EngineTournaments);
+        viewModel.openWindow(Window::OpeningBooks);
     }
     if (arguments.isSet(smokeTest)) {
         QTimer::singleShot(0, &app, [&] { app.exit(workspace.smokeTest() ? 0 : 1); });

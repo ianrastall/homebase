@@ -1,4 +1,4 @@
-add_executable(chesscore_tests core/version_test.cpp core/database_test.cpp)
+add_executable(chesscore_tests core/version_test.cpp core/database_test.cpp core/polyglot_test.cpp)
 target_link_libraries(chesscore_tests PRIVATE chesscore Catch2::Catch2WithMain)
 ocdb_set_warnings(chesscore_tests)
 add_test(NAME core.database_and_version COMMAND chesscore_tests)
@@ -17,7 +17,7 @@ set_tests_properties(cli.version PROPERTIES PASS_REGULAR_EXPRESSION "ocdb-cli ${
 
 if(OCDB_BUILD_GUI)
     add_executable(viewmodel_tests viewmodels/workspace_test.cpp)
-    target_link_libraries(viewmodel_tests PRIVATE viewmodels Catch2::Catch2)
+    target_link_libraries(viewmodel_tests PRIVATE viewmodels services Catch2::Catch2)
     ocdb_set_warnings(viewmodel_tests)
     add_test(NAME viewmodels.navigation COMMAND viewmodel_tests)
 

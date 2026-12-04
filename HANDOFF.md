@@ -23,3 +23,15 @@ The first Phase 2 slice creates a new `.ocdb` directory from PGN in the Database
 - `build/installer/HomebaseSetup.exe` was verified by a temporary per-user install on Windows 11. The Start shortcut pointed to the installed executable and declared `Homebase.OpenChessDb`. The installed app and CLI passed with the Qt SDK off `PATH`. The unsigned setup file remains available in `build/installer/`.
 
 The remaining data work includes memory mapping, header fields for efficient filtering, deduplicated names, a corpus of several million games, and comparison of move codecs before freezing the format. The Database window will browse saved games as its data workflow comes online.
+
+## Clipbase and Opening Books in 0.3.0
+
+The desktop importer appends to a disk-backed, session-only Clipbase. The Jobs panels show file progress, completed games, and throughput, with cancellation. Clipbase can page through game headers, combine its batches into a new `.ocdb` without parsing their PGNs again, and export all of its games as PGN. The named CLI import still writes to the requested destination.
+
+Opening Books reads standard-chess Polyglot records, browses a position by FEN, and follows book moves. PGN surveys start at the displayed position and preserve alternative moves and weights. The exporter limits depth and detects repetitions to bound traversal. In the same window, a configured Windows Polyglot executable can build a `.bin` from PGN. The workspace has a known working executable at `D:/Software/polyglot-win.exe`.
+
+Both Windows presets passed the full suite, including the Clipbase import, page, and save sequence and a book built by the actual Polyglot executable from a Unicode-named PGN. The book was opened and exported as a PGN survey. The full local Super Cuba archive imported all 228,707 games. Older builds stopped at game 129,559 on its `chess 960` spelling.
+
+On the same 130,311,930-byte prefix of that archive, two Release runs per version averaged 10.001 seconds with 0.2.0 and 5.006 seconds with 0.3.0. The 129,558 games produced matching hashes for all three native database files. These are local elapsed times for the mixed-encoding import path.
+
+The 0.3.0 setup is `build/installer/HomebaseSetup.exe`. The native five-window smoke test passed on Windows with the Qt SDK removed from `PATH`. The existing installed 0.2.0 was preserved while verifying the new build. The installer retains the application ID and the previous install-directory behavior.

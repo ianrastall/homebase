@@ -6,6 +6,6 @@ class QMainWindow;
 
 namespace ocdb::ui {
 
-void buildWindow(QMainWindow& window, WorkspaceViewModel::Window kind);
+void buildWindow(QMainWindow& window, WorkspaceViewModel::Window kind, WorkspaceViewModel& viewModel);
 
 }

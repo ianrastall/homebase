@@ -10,4 +10,6 @@
 
 The Windows installer packages Qt Core, Gui, Widgets and Svg from the selected Qt 6.12 kit as separate DLLs. The versioned Qt sources are available from the [Qt release archive](https://download.qt.io/archive/qt/6.12/). It also includes the x64 Microsoft Visual C++ runtime from the selected toolset's redistributable folder.
 
+The Opening Books window can run a separately supplied Polyglot executable to create books. [Polyglot source and documentation](https://github.com/ddugovic/polyglot).
+
 The build patches ADS 4.5.0's Windows version resource generator to read metadata from the ADS checkout. The patch lives in `app/cmake/FixAdsVersioning.cmake`.

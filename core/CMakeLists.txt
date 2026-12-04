@@ -1,4 +1,4 @@
-add_library(chesscore STATIC src/version.cpp src/db/database.cpp src/pgn/pgn.cpp src/game/game.cpp)
+add_library(chesscore STATIC src/version.cpp src/db/database.cpp src/pgn/pgn.cpp src/game/game.cpp src/book/polyglot.cpp)
 target_include_directories(chesscore PUBLIC include)
 target_include_directories(chesscore PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}")
 target_include_directories(chesscore SYSTEM PRIVATE third_party)

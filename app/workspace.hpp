@@ -24,7 +24,7 @@ private:
     void addImportMenu(QMainWindow& window);
 
     WorkspaceViewModel& viewModel_;
-    std::array<std::unique_ptr<QMainWindow>, 4> windows_;
+    std::array<std::unique_ptr<QMainWindow>, 5> windows_;
 };
 
 }
