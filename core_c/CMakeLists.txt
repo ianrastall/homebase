@@ -1,0 +1,7 @@
+add_library(chesscore_c SHARED src/chesscore_c.cpp)
+target_include_directories(chesscore_c PUBLIC include)
+target_compile_definitions(chesscore_c PRIVATE OCDB_C_BUILD)
+target_link_libraries(chesscore_c PRIVATE chesscore)
+set_target_properties(chesscore_c PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+ocdb_set_warnings(chesscore_c)
+set_target_properties(chesscore_c PROPERTIES COMPILE_WARNING_AS_ERROR ON)

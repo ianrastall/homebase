@@ -1,0 +1,42 @@
+# Open Chess Database architecture
+
+Homebase brings the database, Board, and engine tournament workflows into one offline-first workspace. The native database is a versioned binary format. PGN is the exchange format for import, export, and compatible external tools.
+
+## Build and boundaries
+
+| Target | Links | Responsibility |
+| --- | --- | --- |
+| `chesscore` | Standard library, with chess-library planned for the rules layer | Chess rules, game tree, PGN, binary database, indexes, search, UCI parsing, and cancellable work |
+| `chesscore_c` | `chesscore` | Versioned C ABI for consumers outside this repository |
+| `cli` | `chesscore` | `ocdb-cli` for headless database operations and benchmarks |
+| `services` | `chesscore`, Qt Core | External process jobs and user-initiated Syzygy downloads |
+| `viewmodels` | `chesscore`, Qt Core and Gui | QObject state and commands, item models, and undo |
+| `app` | `viewmodels`, `services`, Qt Widgets and Svg, Qt ADS | Four independent top-level dark desktop windows |
+
+The desktop links the C++ model through the view models. External consumers use the C ABI. Core owns database file access, and services will own process launch. Disk I/O and long jobs will run off the GUI thread. The format and ABI are independently versioned.
+
+## Workspace
+
+- **Databases** is the session entry point for locations, databases, and running jobs.
+- **Database** will show one open database with Games, Players, Tournaments, and a docked game preview.
+- **Board** will show one game with docked notation, annotation, engine analysis, and opening reference panels.
+- **Engine Tournaments** will run fastchess as a child process. Its events drive the live view and completed PGNs feed the ordinary importer. Selected tournament games use the same Board window. Ordo rates the stored results.
+
+The Phase 1 navigation opens one shell of each type. Database and Board windows will become keyed to the open database and game as their data workflows arrive. The dark Fusion palette and dock styling are application-wide.
+
+## Storage and engines
+
+An `.ocdb` database will contain memory-mapped indexes and append-only game and name data. Keep fixed-width searchable header fields separate from variable-length game bodies. Benchmark an explicit two-byte move encoding against a legal-move ordinal encoding before freezing the format. Preserve Chess960, custom starting positions, variations, comments, NAGs, markers, and additional PGN tags. Use a write-ahead journal and commit generations for recovery.
+
+Stockfish, fastchess, pgn-extract, and Ordo will run separately from the application. The shared local Syzygy directory will serve Board analysis and engine tournaments. The downloader will use background jobs with progress, cancellation, and verified completion. The Titania snapshot and its binary bundle are tracked separately from the desktop scaffold.
+
+## Build phases
+
+1. **Skeleton** — repository, presets, six targets, versioned C boundary, four navigable shells, and smoke tests.
+2. **Core data** — game tree, PGN and compressed PGN import, database read/write, reopen, round-trip export, and measured corpus throughput.
+3. **Database window** — virtual games table, sorting, filters, players, tournaments, preview.
+4. **Board window** — board, notation, variations, annotations, undo, saving.
+5. **Engines** — Stockfish analysis, fastchess tournaments, Syzygy probing and download management.
+6. **Positions** — position index, exact search, opening tree, cached statistics.
+7. **Tools and views** — pgn-extract and Ordo integrations, notation views, and crosstables.
+8. **Hardening** — integrity checks, compaction, crash recovery, and installer.

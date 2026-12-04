@@ -1,0 +1,7 @@
+add_library(chesscore STATIC src/version.cpp)
+target_include_directories(chesscore PUBLIC include)
+target_include_directories(chesscore PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+set_target_properties(chesscore PROPERTIES POSITION_INDEPENDENT_CODE ON)
+configure_file(src/version_config.hpp.in version_config.hpp @ONLY)
+ocdb_set_warnings(chesscore)
+set_target_properties(chesscore PROPERTIES COMPILE_WARNING_AS_ERROR ON)
