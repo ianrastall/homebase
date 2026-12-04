@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(OpenChessDb VERSION 0.1.0 LANGUAGES C CXX)
+project(OpenChessDb VERSION 0.2.0 LANGUAGES C CXX)
 
 option(OCDB_BUILD_GUI "Build the Qt desktop application" ON)
 option(OCDB_REQUIRE_MSVC_1452 "Require the production MSVC 14.52 toolset" OFF)

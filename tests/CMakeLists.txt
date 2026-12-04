@@ -1,7 +1,7 @@
-add_executable(chesscore_tests core/version_test.cpp)
+add_executable(chesscore_tests core/version_test.cpp core/database_test.cpp)
 target_link_libraries(chesscore_tests PRIVATE chesscore Catch2::Catch2WithMain)
 ocdb_set_warnings(chesscore_tests)
-add_test(NAME core.version COMMAND chesscore_tests)
+add_test(NAME core.database_and_version COMMAND chesscore_tests)
 
 add_executable(chesscore_c_tests core_c/version_test.c)
 target_link_libraries(chesscore_c_tests PRIVATE chesscore_c)

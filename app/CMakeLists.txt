@@ -36,4 +36,8 @@ ocdb_set_warnings(app)
 
 if(WIN32)
     set_target_properties(qtadvanceddocking-qt6 PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+    target_sources(app PRIVATE resources/homebase.rc)
+    target_include_directories(app PRIVATE resources)
+    target_link_libraries(app PRIVATE shell32)
+    qt_add_resources(app homebase_icon PREFIX "/" FILES resources/homebase.ico)
 endif()

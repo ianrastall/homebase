@@ -6,7 +6,7 @@ Homebase brings the database, Board, and engine tournament workflows into one of
 
 | Target | Links | Responsibility |
 | --- | --- | --- |
-| `chesscore` | Standard library, with chess-library planned for the rules layer | Chess rules, game tree, PGN, binary database, indexes, search, UCI parsing, and cancellable work |
+| `chesscore` | Standard library and chess-library | Chess rules, game tree, PGN, binary database, indexes, search, UCI parsing, and cancellable work |
 | `chesscore_c` | `chesscore` | Versioned C ABI for consumers outside this repository |
 | `cli` | `chesscore` | `ocdb-cli` for headless database operations and benchmarks |
 | `services` | `chesscore`, Qt Core | External process jobs and user-initiated Syzygy downloads |
@@ -14,6 +14,8 @@ Homebase brings the database, Board, and engine tournament workflows into one of
 | `app` | `viewmodels`, `services`, Qt Widgets and Svg, Qt ADS | Four independent top-level dark desktop windows |
 
 The desktop links the C++ model through the view models. External consumers use the C ABI. Core owns database file access, and services will own process launch. Disk I/O and long jobs will run off the GUI thread. The format and ABI are independently versioned.
+
+The supported desktop platform is Windows 10 version 1809 or later and Windows 11 x64. Inno Setup installs Homebase for one user and creates a Start shortcut. The Windows process and shortcut share the `Homebase.OpenChessDb` application ID for taskbar grouping and pinning.
 
 ## Workspace
 
@@ -28,6 +30,8 @@ The Phase 1 navigation opens one shell of each type. Database and Board windows 
 
 An `.ocdb` database will contain memory-mapped indexes and append-only game and name data. Keep fixed-width searchable header fields separate from variable-length game bodies. Benchmark an explicit two-byte move encoding against a legal-move ordinal encoding before freezing the format. Preserve Chess960, custom starting positions, variations, comments, NAGs, markers, and additional PGN tags. Use a write-ahead journal and commit generations for recovery.
 
+The first Phase 2 path streams PGN one game at a time. Homebase tokenizes PGN to retain NAGs, line comments, and result markers. The pinned chess-library handles SAN and legal move replay. Move records are two-byte little-endian words with explicit source, destination, and promotion or castling fields. Separate codes represent comments, variations, and ChessBase-style analysis null moves. En passant uses the replayed position. The index stores 64-bit body offsets and lengths, and the header stores a prototype version, game count, and body file size. Import writes a sibling `.importing` directory and publishes it after all files close successfully. Export restores chess content in normalized PGN form.
+
 Stockfish, fastchess, pgn-extract, and Ordo will run separately from the application. The shared local Syzygy directory will serve Board analysis and engine tournaments. The downloader will use background jobs with progress, cancellation, and verified completion. The Titania snapshot and its binary bundle are tracked separately from the desktop scaffold.
 
 ## Build phases
@@ -39,4 +43,4 @@ Stockfish, fastchess, pgn-extract, and Ordo will run separately from the applica
 5. **Engines** — Stockfish analysis, fastchess tournaments, Syzygy probing and download management.
 6. **Positions** — position index, exact search, opening tree, cached statistics.
 7. **Tools and views** — pgn-extract and Ordo integrations, notation views, and crosstables.
-8. **Hardening** — integrity checks, compaction, crash recovery, and installer.
+8. **Hardening** — integrity checks, compaction, crash recovery, and installer upgrades.

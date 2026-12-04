@@ -3,12 +3,23 @@
 
 #include <QApplication>
 #include <QCommandLineParser>
+#include <QIcon>
 #include <QTimer>
+
+#ifdef Q_OS_WIN
+#include <shobjidl.h>
+#endif
 
 int main(int argc, char* argv[])
 {
+#ifdef Q_OS_WIN
+    SetCurrentProcessExplicitAppUserModelID(L"Homebase.OpenChessDb");
+#endif
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("Homebase"));
+#ifdef Q_OS_WIN
+    app.setWindowIcon(QIcon(QStringLiteral(":/resources/homebase.ico")));
+#endif
     ocdb::WorkspaceViewModel viewModel;
     app.setApplicationVersion(viewModel.version());
     ocdb::ui::applyTheme(app);

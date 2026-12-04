@@ -15,4 +15,11 @@ The Phase 1 test suite exercises the Qt-free core and CLI, the ABI from an actua
 
 ## Phase 2
 
-Start with the game tree and preserve Chess960 plus custom starting positions in both encoding and PGN round-trips. Add streaming import and per-game binary bodies, then compare size, import throughput, and replay costs on a large corpus before freezing the native format. Record corpus and hardware details alongside the measurements. The `ocdb-cli bench --corpus` workload belongs with those implementations.
+The first Phase 2 slice creates a new `.ocdb` directory from PGN in the Databases window or the CLI. The core can reopen and export its binary files. It saves two-byte moves, starting positions, Chess960, nested variations, comments, NAGs, additional tags, and ChessBase-style analysis null moves. PGN export normalizes formatting. The format is provisional.
+
+- On Windows 11 Pro x64, with MSVC 14.52 and Qt 6.12.1, all five tests passed in both Debug and Release and all three tests passed in the separate headless Release build.
+- The installed `ocdb-cli` imported and exported 223 U.S. Masters games. The external Zstandard-to-stdin test also imported all 223 games.
+- `greatest-tournaments.pgn` (8,400,526 bytes) imported directly in mixed-encoding mode. The 6,791 games occupied 5,826,484 bytes across the three native files. The import took 0.591 seconds in this run. Exporting and reimporting produced matching SHA-256 hashes for all three files.
+- `build/installer/HomebaseSetup.exe` was verified by a temporary per-user install on Windows 11. The Start shortcut pointed to the installed executable and declared `Homebase.OpenChessDb`. The installed app and CLI passed with the Qt SDK off `PATH`. The unsigned setup file remains available in `build/installer/`.
+
+The remaining data work includes memory mapping, header fields for efficient filtering, deduplicated names, a corpus of several million games, and comparison of move codecs before freezing the format. The Database window will browse saved games as its data workflow comes online.

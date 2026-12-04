@@ -1,6 +1,19 @@
 # Homebase · Open Chess Database
 
-Homebase is a free, open-source desktop workspace for chess databases, game analysis, and engine tournaments. The Phase 1 app opens the Databases window. Use **Window** or **Ctrl+1** through **Ctrl+4** to open or focus the four workspace windows. Use **View** to reopen closed panels, or `--show-all-windows` to open the full workspace at startup.
+Homebase is a free, open-source desktop workspace for chess databases, game analysis, and engine tournaments. It opens the Databases window. Use **Window** or **Ctrl+1** through **Ctrl+4** to open or focus the four workspace windows. Use **View** to reopen closed panels, or `--show-all-windows` to open the full workspace at startup.
+
+## Install and import
+
+Run `HomebaseSetup.exe` on 64-bit Windows 10 (version 1809 or later) or Windows 11. Setup installs for the current user and creates a **Homebase** Start-menu shortcut. Open that shortcut to launch the app. To keep it on the taskbar, right-click the running Homebase icon and choose **Pin to taskbar**.
+
+In **Databases**, choose **File → Import PGN**, then select a PGN, its text encoding, and a new `.ocdb` destination. The import runs in the background with a Cancel button. The CLI can also reopen a database and export it as PGN.
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\Homebase\ocdb-cli.exe" import games.pgn MyGames.ocdb
+& "$env:LOCALAPPDATA\Programs\Homebase\ocdb-cli.exe" export MyGames.ocdb roundtrip.pgn
+```
+
+Use `--latin1` for ISO-8859-1 PGNs or `--mixed-encoding` for archives that combine UTF-8 and Windows-1252. Mixed mode interprets bytes outside valid UTF-8 sequences as Windows-1252. The import command accepts `-` as its source for an external binary-safe pipeline. This first import creates a new database. It reports malformed games and leaves the destination unpublished when an import fails. The database format is provisional.
 
 ## Windows build
 
@@ -25,5 +38,7 @@ $env:Path = "$env:Qt6_ROOT\bin;$env:Path"
 ```
 
 To populate the Release app folder with its Qt runtime, run `windeployqt --release --no-translations` on `OpenChessDb.exe`. CMake places the docking DLL beside the executable. The test suite includes an offscreen desktop smoke test and headless C++ core, C ABI, CLI, and view-model tests.
+
+For a setup executable, install Inno Setup 6 and run `./installer/build.ps1` after building Release in the same developer environment. It uses `Qt6_ROOT` and `VCToolsRedistDir` and writes `build/installer/HomebaseSetup.exe`.
 
 See [architecture](docs/architecture.md), [handoff](HANDOFF.md), and [third-party dependencies](THIRD_PARTY.md). Homebase source is licensed under [GPL-3.0-only](LICENSE).

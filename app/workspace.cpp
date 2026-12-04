@@ -7,10 +7,13 @@
 #include <QAction>
 #include <QApplication>
 #include <QDesktopServices>
+#include <QFileDialog>
+#include <QInputDialog>
 #include <QKeySequence>
 #include <QMainWindow>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QProgressDialog>
 #include <QUrl>
 
 namespace {
@@ -71,6 +74,9 @@ std::unique_ptr<QMainWindow> ocdb::ui::Workspace::createWindow(Window kind)
     window->setObjectName(QString::fromLatin1(info.name));
     window->setWindowTitle(tr("%1 — Homebase").arg(title(info)));
     window->resize(1024, 680);
+    if (kind == Window::Databases) {
+        addImportMenu(*window);
+    }
     buildWindow(*window, kind);
 
     auto* windowMenu = window->menuBar()->addMenu(tr("&Window"));
@@ -96,10 +102,68 @@ std::unique_ptr<QMainWindow> ocdb::ui::Workspace::createWindow(Window kind)
     return window;
 }
 
+void ocdb::ui::Workspace::addImportMenu(QMainWindow& window)
+{
+    auto* fileMenu = window.menuBar()->addMenu(tr("&File"));
+    auto* import = fileMenu->addAction(tr("Import &PGN…"));
+    import->setObjectName(QStringLiteral("importPgn"));
+    auto* progress = new QProgressDialog(tr("Importing PGN…"), tr("Cancel"), 0, 0, &window);
+    progress->setWindowTitle(tr("Import PGN"));
+    progress->setAutoReset(false);
+    progress->setAutoClose(false);
+    progress->setMinimumDuration(0);
+
+    connect(import, &QAction::triggered, &window, [this, parent = &window] {
+        const auto input = QFileDialog::getOpenFileName(parent, tr("Import PGN"), {}, tr("PGN files (*.pgn)"));
+        if (input.isEmpty()) {
+            return;
+        }
+        const QString utf8 = QStringLiteral("UTF-8");
+        const QString latin1 = QStringLiteral("ISO-8859-1 (Latin-1)");
+        const QString mixed = tr("Mixed UTF-8 and Windows-1252");
+        bool accepted = false;
+        const auto encoding = QInputDialog::getItem(parent, tr("PGN encoding"), tr("Text encoding"),
+            {utf8, latin1, mixed}, 0, false, &accepted);
+        if (!accepted) {
+            return;
+        }
+
+        QFileDialog output(parent, tr("Create database"), {}, tr("Homebase databases (*.ocdb)"));
+        output.setAcceptMode(QFileDialog::AcceptSave);
+        output.setDefaultSuffix(QStringLiteral("ocdb"));
+        if (output.exec() == QDialog::Accepted) {
+            using Encoding = WorkspaceViewModel::PgnTextEncoding;
+            const auto mode = encoding == mixed ? Encoding::mixed_utf8_windows1252
+                : encoding == latin1 ? Encoding::latin1 : Encoding::utf8;
+            viewModel_.importPgn(input, output.selectedFiles().constFirst(), mode);
+        }
+    });
+    connect(progress, &QProgressDialog::canceled, &viewModel_, &WorkspaceViewModel::cancelImport);
+    connect(&viewModel_, &WorkspaceViewModel::importingChanged, &window, [import, progress](bool importing) {
+        import->setEnabled(!importing);
+        if (importing) {
+            progress->reset();
+            progress->show();
+        } else {
+            progress->hide();
+        }
+    });
+    connect(&viewModel_, &WorkspaceViewModel::importFinished, &window, [parent = &window](bool ok, const QString& message) {
+        if (parent->isVisible()) {
+            if (ok) {
+                QMessageBox::information(parent, tr("Import PGN"), message);
+            } else {
+                QMessageBox::warning(parent, tr("Import PGN"), message);
+            }
+        }
+    });
+}
+
 bool ocdb::ui::Workspace::smokeTest()
 {
     auto* databases = windows_.at(index(Window::Databases)).get();
-    if (!databases || !databases->isVisible() || !databases->centralWidget()) {
+    if (!databases || !databases->isVisible() || !databases->centralWidget() ||
+        !databases->findChild<QAction*>(QStringLiteral("importPgn"))) {
         return false;
     }
     for (const auto& info : windowInfo) {
