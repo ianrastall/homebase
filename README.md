@@ -4,18 +4,26 @@ Homebase is a free, open-source desktop workspace for chess databases, game anal
 
 ## Install and import
 
-Run `HomebaseSetup.exe` on 64-bit Windows 10 (version 1809 or later) or Windows 11. Setup installs for the current user and creates a **Homebase** Start-menu shortcut. Open that shortcut to launch the app. To keep it on the taskbar, right-click the running Homebase icon and choose **Pin to taskbar**.
+Run `HomebaseSetup.exe` on 64-bit Windows 10 (version 1809 or later) or Windows 11. Setup installs for the current user, in `D:\Homebase` when drive D exists and otherwise in `%LOCALAPPDATA%\Programs\Homebase`, and creates a **Homebase** Start-menu shortcut. Upgrades keep the existing folder and your settings. Open that shortcut to launch the app. To keep it on the taskbar, right-click the running Homebase icon and choose **Pin to taskbar**.
 
 In **Databases**, choose **File → Import PGN** and select a file. The Jobs panel displays the number of games processed, bytes read, and import rate. Each successful import adds games to the session **Clipbase**. You can browse the games there, then choose **File → Save Clipbase as Database** for an `.ocdb` copy or **Export Clipbase as PGN**. Clipbase itself is temporary and closes with Homebase. **Import PGN with Encoding** lets you select a specific encoding when needed.
 
 The CLI can import directly into a named database and reopen it for PGN export.
 
 ```powershell
-& "$env:LOCALAPPDATA\Programs\Homebase\ocdb-cli.exe" import games.pgn MyGames.ocdb
-& "$env:LOCALAPPDATA\Programs\Homebase\ocdb-cli.exe" export MyGames.ocdb roundtrip.pgn
+& "D:\Homebase\ocdb-cli.exe" import games.pgn MyGames.ocdb
+& "D:\Homebase\ocdb-cli.exe" export MyGames.ocdb roundtrip.pgn
 ```
 
 Use `--latin1` for ISO-8859-1 PGNs or `--mixed-encoding` for archives that combine UTF-8 and Windows-1252. Mixed mode interprets bytes outside valid UTF-8 sequences as Windows-1252. The import command accepts `-` as its source for an external binary-safe pipeline. This first import creates a new database. It reports malformed games and leaves the destination unpublished when an import fails. The database format is provisional.
+
+## Browse and sort games
+
+Use **File → Open Database** and select the existing `.ocdb` folder. Use **File → Show Clipbase** to return to the session's imported games.
+
+Click a column header to sort the entire database. Click it again to reverse the order. Elo, ply counts, and round numbers sort numerically, and empty values stay at the bottom. A new sort runs in the background with progress and a **Cancel sort** button. Use the page number to jump within the sorted list.
+
+**Columns** shows or hides fields and remembers your choices. The default columns include players, Elos, result, ply count, ECO, opening, variation, event, site, date, and round. Optional columns include tournament board, Chess960 starting position number, federations, FIDE IDs, teams, time control, and termination. Ply counts come from the PGN tag when present, or from the stored main line. Chess960 positions use the 0–959 numbering when the starting array can be identified.
 
 ## Opening books
 
@@ -25,28 +33,18 @@ For **Make Book from PGN**, choose a compatible Windows Polyglot executable once
 
 ## Windows build
 
-Use x64 MSVC Build Tools 14.52, Qt 6.12.x for MSVC with Core, Gui, Widgets and Svg, Kitware's Windows build of CMake 3.28 or later, Ninja, Git, and a bootstrapped vcpkg checkout. The dependency manifest pins the vcpkg baseline at the `2026.10.16` tag. Fetch the tag when preparing vcpkg so the baseline is available locally. CMake fetches the pinned Qt Advanced Docking System source at first configure.
-
-Start in the x64 developer environment with `vcvars64.bat -vcvars_ver=14.52`. In PowerShell, point the build at the installations on your machine.
+Homebase is a [Titania](../README.md) app. It builds with the shared toolchain in `D:\titania\toolchain` (MSVC 14.52, Qt 6.12.1, CMake, Ninja and vcpkg) and fetches `titania-ui` at a pinned tag from `../titania-ui`, which supplies the theme, Settings, About, docking, build conventions and installer tooling. CMake also fetches the pinned Qt Advanced Docking System source at first configure.
 
 ```powershell
-$env:VCPKG_ROOT = 'C:\path\to\vcpkg'
-$env:Qt6_ROOT = 'C:\Qt\6.12.1\msvc2022_64'
+. D:\titania\toolchain\Enter-Toolchain.ps1
 cmake --preset windows-msvc-release
 cmake --build --preset windows-msvc-release
 ctest --preset windows-msvc-release
+.\build\windows-msvc-release\bin\OpenChessDb.exe --show-all-windows
 ```
 
-Use `windows-msvc-debug` for the Debug build. An ignored `CMakeUserPresets.json` can define a local preset that inherits the shipped configure preset and sets `Qt6_ROOT`.
+Use `windows-msvc-debug` for the Debug build. `build\<preset>\bin` holds the app, the docking DLL, the CLI, the C ABI DLL and the tests. The suite covers the Qt-free core, the C ABI from a C caller, the CLI, the view models, an offscreen desktop smoke test, and the Titania style check.
 
-```powershell
-$env:Path = "$env:Qt6_ROOT\bin;$env:Path"
-.\build\windows-msvc-release\app\OpenChessDb.exe --show-all-windows
-.\build\windows-msvc-release\cli\ocdb-cli.exe --version
-```
-
-To populate the Release app folder with its Qt runtime, run `windeployqt --release --no-translations` on `OpenChessDb.exe`. CMake places the docking DLL beside the executable. The test suite includes an offscreen desktop smoke test and headless C++ core, C ABI, CLI, and view-model tests.
-
-For a setup executable, install Inno Setup 6 and run `./installer/build.ps1` after building Release in the same developer environment. It uses `Qt6_ROOT` and `VCToolsRedistDir` and writes `build/installer/HomebaseSetup.exe`.
+`.\installer\build.ps1` writes `build\installer\HomebaseSetup.exe` after a Release build, with the Qt and MSVC runtimes and license notices. `.\installer\test.ps1` installs it into a temporary folder, checks the Start shortcut and application ID, runs the installed app and CLI without the Qt SDK, and uninstalls; it refuses to run while Homebase is installed.
 
 See [architecture](docs/architecture.md), [handoff](HANDOFF.md), and [third-party dependencies](THIRD_PARTY.md). Homebase source is licensed under [GPL-3.0-only](LICENSE).

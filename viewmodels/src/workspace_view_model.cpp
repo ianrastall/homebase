@@ -26,13 +26,6 @@ chesscore::PgnEncoding coreEncoding(ocdb::WorkspaceViewModel::PgnTextEncoding en
 
 }
 
-ocdb::WorkspaceViewModel::WorkspaceViewModel(QObject* parent)
-    : QObject(parent), clipbase_(QDir::temp().filePath(QStringLiteral("Homebase-Clipbase-XXXXXX")))
-{
-}
-
-ocdb::WorkspaceViewModel::~WorkspaceViewModel() = default;
-
 QString ocdb::WorkspaceViewModel::version() const
 {
     const auto version = chesscore::version();
@@ -109,7 +102,7 @@ void ocdb::WorkspaceViewModel::startImport(const QString& source, const QString&
                 emit importingChanged(false);
                 emit importFinished(ok, !ok && stop.stop_requested() ? tr("Import cancelled.") : message);
                 if (ok && clipbase) {
-                    openWindow(Window::Database);
+                    showClipbase();
                 }
             }, Qt::QueuedConnection);
         });
@@ -157,44 +150,6 @@ void ocdb::WorkspaceViewModel::writeClipbase(const QString& destination, bool as
     } catch (const std::exception& error) {
         emit clipbaseOutputFinished(false, QString::fromUtf8(error.what()));
     }
-}
-
-void ocdb::WorkspaceViewModel::loadClipbasePage(quint64 first)
-{
-    const auto request = ++pageRequest_;
-    pageWorker_.request_stop();
-    pageWorker_ = std::jthread([this, batches = batches_, first, request](std::stop_token stop) {
-        QList<QStringList> rows;
-        QString error;
-        auto offset = first;
-        for (const auto& batch : batches) {
-            if (stop.stop_requested()) {
-                return;
-            }
-            if (offset >= batch.games) {
-                offset -= batch.games;
-                continue;
-            }
-            const auto found = chesscore::game_headers(batch.path, offset, static_cast<std::uint32_t>(pageSize - rows.size()));
-            if (!found) {
-                error = QString::fromUtf8(found.error());
-                break;
-            }
-            for (const auto& game : *found) {
-                rows.push_back({QString::fromUtf8(game.white), QString::fromUtf8(game.black), QString::fromUtf8(game.result),
-                    QString::fromUtf8(game.event), QString::fromUtf8(game.date)});
-            }
-            offset = 0;
-            if (rows.size() == static_cast<qsizetype>(pageSize)) {
-                break;
-            }
-        }
-        QMetaObject::invokeMethod(this, [this, first, request, rows = std::move(rows), error] {
-            if (request == pageRequest_) {
-                emit clipbasePageReady(first, rows, error);
-            }
-        }, Qt::QueuedConnection);
-    });
 }
 
 void ocdb::WorkspaceViewModel::cancelImport()

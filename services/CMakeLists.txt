@@ -1,5 +1,5 @@
 add_library(services STATIC src/tool_locations.cpp src/polyglot_process.cpp include/ocdb/polyglot_process.hpp)
 target_include_directories(services PUBLIC include)
 target_link_libraries(services PUBLIC Qt6::Core PRIVATE chesscore)
-ocdb_set_warnings(services)
+titania_set_warnings(services)
 set_target_properties(services PROPERTIES AUTOMOC ON)

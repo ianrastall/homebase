@@ -1,9 +1,10 @@
-add_library(chesscore STATIC src/version.cpp src/db/database.cpp src/pgn/pgn.cpp src/game/game.cpp src/book/polyglot.cpp)
+add_library(chesscore STATIC src/version.cpp src/db/database.cpp src/pgn/pgn.cpp src/game/game.cpp
+    src/game/game_columns.cpp src/book/polyglot.cpp)
 target_include_directories(chesscore PUBLIC include)
 target_include_directories(chesscore PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}")
 target_include_directories(chesscore SYSTEM PRIVATE third_party)
 target_compile_definitions(chesscore PRIVATE CHESS_NO_EXCEPTIONS)
 set_target_properties(chesscore PROPERTIES POSITION_INDEPENDENT_CODE ON)
 configure_file(src/version_config.hpp.in version_config.hpp @ONLY)
-ocdb_set_warnings(chesscore)
+titania_set_warnings(chesscore)
 set_target_properties(chesscore PROPERTIES COMPILE_WARNING_AS_ERROR ON)

@@ -42,6 +42,8 @@ inline constexpr std::uint32_t max_game_events = 250'000;
 inline constexpr std::size_t max_variation_depth = 256;
 
 [[nodiscard]] std::string_view tag(const Tags& tags, std::string_view name);
+[[nodiscard]] std::string normalized_variant(std::string_view name);
+[[nodiscard]] bool is_chess960(std::string_view normalized);
 [[nodiscard]] std::string_view result_text(Result result);
 [[nodiscard]] std::uint16_t encode_move(chess::Move move);
 
@@ -52,6 +54,10 @@ public:
     [[nodiscard]] const chess::Board& board() const noexcept { return board_; }
     [[nodiscard]] bool inside_variation() const noexcept { return !continuations_.empty(); }
     [[nodiscard]] chess::Move decode_move(std::uint16_t code) const;
+    [[nodiscard]] chess::Move play_san(std::string_view san);
+    // legal() accepts analysis null moves outside check. apply() plays a move that legal() accepted.
+    [[nodiscard]] bool legal(chess::Move move) const;
+    void apply(chess::Move move);
     void play(chess::Move move);
     void branch();
     void end_branch();

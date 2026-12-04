@@ -13,7 +13,7 @@
       "cacheVariables": {
         "VCPKG_TARGET_TRIPLET": "x64-windows",
         "VCPKG_HOST_TRIPLET": "x64-windows",
-        "OCDB_REQUIRE_MSVC_1452": true
+        "TITANIA_REQUIRE_MSVC_1452": true
       }
     },
     {

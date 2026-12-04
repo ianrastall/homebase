@@ -12,4 +12,6 @@ The Windows installer packages Qt Core, Gui, Widgets and Svg from the selected Q
 
 The Opening Books window can run a separately supplied Polyglot executable to create books. [Polyglot source and documentation](https://github.com/ddugovic/polyglot).
 
-The build patches ADS 4.5.0's Windows version resource generator to read metadata from the ADS checkout. The patch lives in `app/cmake/FixAdsVersioning.cmake`.
+The build patches ADS 4.5.0's Windows version resource generator to read metadata from the ADS checkout. The patch lives in `titania-ui/cmake/FixAdsVersioning.cmake`.
+
+`titania-ui` (The Unlicense) supplies the theme, Settings, About, docking styles, build conventions and installer tooling, pinned by tag in `CMakeLists.txt`.

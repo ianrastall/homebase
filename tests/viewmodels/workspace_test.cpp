@@ -11,6 +11,7 @@
 #include <catch2/catch_session.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <vector>
 
 int main(int argc, char* argv[])
@@ -93,7 +94,8 @@ TEST_CASE("Workspace imports a PGN off the GUI thread and reports the result")
     const auto databasePath = directory.filePath(QStringLiteral("Café.ocdb"));
     QFile source(pgnPath);
     REQUIRE(source.open(QIODevice::WriteOnly));
-    REQUIRE(source.write("[White \"Clipbase player\"]\n1.e4 e5 *\n") > 0);
+    REQUIRE(source.write("[White \"Clipbase player\"]\n[WhiteElo \"900\"]\n1.e4 e5 *\n\n"
+        "[White \"Higher rated\"]\n[WhiteElo \"2100\"]\n1.d4 *\n") > 0);
     source.close();
 
     QEventLoop loop;
@@ -112,14 +114,15 @@ TEST_CASE("Workspace imports a PGN off the GUI thread and reports the result")
     REQUIRE(finished);
     REQUIRE(ok);
     REQUIRE_FALSE(model.importing());
-    REQUIRE(model.clipbaseGames() == 1);
+    REQUIRE(model.clipbaseGames() == 2);
 
     QList<QStringList> rows;
-    QObject::connect(&model, &ocdb::WorkspaceViewModel::clipbasePageReady, &loop,
-        [&](quint64, const QList<QStringList>& result, const QString&) { rows = result; loop.quit(); });
-    model.loadClipbasePage(0);
+    QString pageError;
+    QObject::connect(&model, &ocdb::WorkspaceViewModel::gameTablePageReady, &loop,
+        [&](quint64, const QList<QStringList>& result, const QString& error) { rows = result; pageError = error; loop.quit(); });
+    model.loadGameTablePage(0);
     loop.exec();
-    REQUIRE(rows.size() == 1);
+    REQUIRE(rows.size() == 2);
     REQUIRE(rows.front().front() == QStringLiteral("Clipbase player"));
 
     bool saved = false;
@@ -129,4 +132,26 @@ TEST_CASE("Workspace imports a PGN off the GUI thread and reports the result")
     loop.exec();
     REQUIRE(saved);
     REQUIRE(QFile::exists(databasePath + QStringLiteral("/games.idx")));
+
+    QString title;
+    QObject::connect(&model, &ocdb::WorkspaceViewModel::gameTableSource, &loop,
+        [&](const QString& name, quint64) { title = name; });
+    model.openGameDatabase(databasePath);
+    loop.exec();
+    REQUIRE(pageError.isEmpty());
+    REQUIRE(title == QStringLiteral("Café.ocdb"));
+    REQUIRE(rows.front().front() == QStringLiteral("Clipbase player"));
+
+    const auto columns = ocdb::WorkspaceViewModel::gameTableColumns();
+    const auto elo = std::ranges::find(columns, QStringLiteral("WhiteElo"), &ocdb::GameTableColumn::tag);
+    REQUIRE(elo != columns.end());
+    const auto index = static_cast<int>(elo - columns.begin());
+    model.sortGameTable(index, true);
+    loop.exec();
+    REQUIRE(pageError.isEmpty());
+    REQUIRE(rows.front().front() == QStringLiteral("Higher rated"));
+    model.sortGameTable(index, false);
+    loop.exec();
+    REQUIRE(pageError.isEmpty());
+    REQUIRE(rows.front().front() == QStringLiteral("Clipbase player"));
 }

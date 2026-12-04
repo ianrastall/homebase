@@ -11,7 +11,7 @@ The Phase 1 test suite exercises the Qt-free core and CLI, the ABI from an actua
 - The Debug and Release presets configured and built with Kitware CMake 4.4.3, MSVC 19.52.37029 in `/std:c++23` mode, and Qt 6.12.1. Each passed all five CTest entries, including closing and reopening dock panels from the desktop menus.
 - The separate headless Release build passed its three tests with the desktop targets disabled. On this workstation vcpkg built Catch2 with the installed MSVC 14.44 toolset. The project and test executables were built with MSVC 14.52.
 - The local Release application was deployed with `windeployqt` and passed its native Windows smoke test with the Qt kit removed from `PATH`.
-- `build/Enter-Phase1Build.ps1` activates the isolated toolchain used for these checks on this workstation. The standard setup is documented in `README.md`.
+- `D:\titania\toolchain\Enter-Toolchain.ps1` activates the isolated toolchain used for these checks on this workstation. It lived in `build/` until the move to Titania. The standard setup is documented in `README.md`.
 
 ## Phase 2
 
@@ -35,3 +35,39 @@ Both Windows presets passed the full suite, including the Clipbase import, page,
 On the same 130,311,930-byte prefix of that archive, two Release runs per version averaged 10.001 seconds with 0.2.0 and 5.006 seconds with 0.3.0. The 129,558 games produced matching hashes for all three native database files. These are local elapsed times for the mixed-encoding import path.
 
 The 0.3.0 setup is `build/installer/HomebaseSetup.exe`. The native five-window smoke test passed on Windows with the Qt SDK removed from `PATH`. The existing installed 0.2.0 was preserved while verifying the new build. The installer retains the application ID and the previous install-directory behavior.
+
+## Throughput pass on December 4, 2026
+
+Profiling showed that a single thread tokenizing PGN limited import. Export spent most of its time in per-token `std::ostream` locking and locale work. Column sorts scanned the database on one thread.
+
+- Import cuts the input into batches of whole games on the reading thread. `GameStarts` follows comments, tag values, escape lines, variation depth, and result tokens to find each game's first byte without tokenizing it. Workers then tokenize, replay, and encode the batches. The next 1 MiB block is read in the background, and batch buffers are reused.
+- The tokenizer classifies bytes with a lookup table, scans whitespace and symbols directly in memory, skips UTF-8 conversion for ASCII text, and no longer calls vectorized searches on short tokens.
+- Export formats batches into memory on worker threads and writes them in order. Each move is checked for legality once. Import and export share `OrderedJobs` and use up to 16 workers.
+- Sorts of at least 131,072 games scan contiguous slices in parallel and merge their dictionaries.
+
+These are Release timings on this 16-thread workstation, with warm file caches.
+
+| Workload | Before | After |
+| --- | --- | --- |
+| Import, 130 MB Cuba prefix, 129,558 games | 2.11 s | 0.55 s |
+| Import, full Cuba archive, 228,707 games | 3.83 s | 0.95 s |
+| Export, 129,558 games | 10.64 s | 0.50 s |
+| Sort, 12.9 million-game fixture, White | 3.82 s | 0.76 s |
+
+The previous sequential build and this one produced byte-identical databases and identical messages for the Cuba prefix, the full archive, `greatest-tournaments.pgn`, and the twelve PGNs in `D:/tournaments`, in both UTF-8 and mixed-encoding modes, and for an import from standard input. The same held for a generated corpus of boundary edge cases, which the core tests also import. Exports were byte-identical. All 50 columns of the full archive sorted identically to an independent stable `CompareStringEx` sort. Both Windows presets passed all five tests.
+
+The reading thread now spends most of its time in `GameStarts` and in `ReadFile`, at roughly 0.3 s and 0.1 s for the prefix.
+
+## Move to Titania on December 4, 2026
+
+The repository moved from `D:\homebase` to `D:\titania\homebase` with its history and uncommitted work. The pinned MSVC 14.52, Qt 6.12.1 and vcpkg toolchain moved from `build/deps` to `D:\titania\toolchain`, shared by all Titania apps. The Release preset was configured fresh, built, and passed all five tests from the new location. Homebase is the first Titania app. Adopting `titania-ui` (theme, settings, About, docking, CMake helpers, installer tooling and style check) is the next structural step; the app keeps the `Homebase.OpenChessDb` AppUserModelID and its installer `AppId`.
+
+## titania-ui adoption on December 4, 2026
+
+Homebase builds on `titania-ui` v0.2.0, fetched by tag from `../titania-ui`.
+
+- The build uses `titania_configure_project`, `titania_set_warnings` and `titania_add_app`. Executables, DLLs and tests now land in `build/<preset>/bin`. `TITANIA_BUILD_GUI` and `TITANIA_REQUIRE_MSVC_1452` replace the `OCDB_` options. The ADS fetch and its patch moved into `titania::ui_docking`. The executable gains a version resource; its icon is the default window icon.
+- `app/theme.*` is gone. The theme now follows the Windows accent by default instead of the fixed teal, with **File > Settings** (Ctrl+,) in every window to choose a custom accent. **File > Exit** closes the workspace. **Help > About Homebase** is the shared Titania dialog.
+- Settings moved from `HKCU\Software\Homebase\Homebase` to `HKCU\Software\Titania\Homebase`. The first start copies the old values (column choices, the Polyglot path) once and leaves the old key in place.
+- `installer/build.ps1` uses `Build-TitaniaInstaller.ps1` with the same AppId, AppUserModelID, setup name and payload. Setup prefers `D:\Homebase` when drive D exists, otherwise `%LOCALAPPDATA%\Programs\Homebase`; an upgrade keeps the existing folder. `installer/test.ps1` replaces `build/Verify-HomebaseSetup.ps1`.
+- A `style.check` test now covers `app` and `viewmodels`. Both presets passed all six tests, and `HomebaseSetup.exe` 0.4.0 built.

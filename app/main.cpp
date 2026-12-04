@@ -1,29 +1,26 @@
-#include "theme.hpp"
 #include "workspace.hpp"
+
+#include <titania/application.hpp>
 
 #include <QApplication>
 #include <QCommandLineParser>
-#include <QIcon>
 #include <QTimer>
-
-#ifdef Q_OS_WIN
-#include <shobjidl.h>
-#endif
 
 int main(int argc, char* argv[])
 {
-#ifdef Q_OS_WIN
-    SetCurrentProcessExplicitAppUserModelID(L"Homebase.OpenChessDb");
-#endif
+    titania::AppIdentity identity{
+        QStringLiteral("Homebase"),
+        QStringLiteral("Homebase.OpenChessDb"), // Shared with every installed Start shortcut; never change.
+        {},
+        QStringLiteral("GPL-3.0-only"),
+    };
+    titania::prepareProcess(identity);
     QApplication app(argc, argv);
-    app.setApplicationName(QStringLiteral("Homebase"));
-    app.setOrganizationName(QStringLiteral("Homebase"));
-#ifdef Q_OS_WIN
-    app.setWindowIcon(QIcon(QStringLiteral(":/resources/homebase.ico")));
-#endif
     ocdb::WorkspaceViewModel viewModel;
-    app.setApplicationVersion(viewModel.version());
-    ocdb::ui::applyTheme(app);
+    identity.version = viewModel.version();
+    titania::initialize(app, identity);
+    // Versions before 0.4.0 stored settings under Homebase/Homebase.
+    titania::importLegacySettings(QStringLiteral("Homebase"), QStringLiteral("Homebase"));
 
     QCommandLineParser arguments;
     arguments.addHelpOption();

@@ -1,9 +1,11 @@
 #include <chesscore/database.hpp>
+#include <chesscore/game_table.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <filesystem>
+#include <algorithm>
 #include <array>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <random>
@@ -137,6 +139,101 @@ TEST_CASE("Mixed encoding preserves valid UTF-8 and converts isolated Windows-12
     REQUIRE(normalized.str().find("Café — Finale") != std::string::npos);
 }
 
+TEST_CASE("PGN tokens and quoted text survive input buffer boundaries")
+{
+    Area area;
+    // The importer reads 1 MiB blocks.
+    constexpr std::size_t block = 1024 * 1024;
+    const auto database = area.path / "boundary.ocdb";
+    std::string pgn = "[Event \"";
+    pgn.resize(block - 1, 'x');
+    pgn += "\\\"quoted\\\"\"]\n1. ";
+    pgn.resize(2 * block - 1, ' ');
+    pgn += "e4 *\n";
+    std::istringstream source(std::move(pgn));
+    REQUIRE(chesscore::import_pgn(source, database) == 1);
+    std::ostringstream exported;
+    REQUIRE(chesscore::export_pgn(database, exported) == 1);
+    CHECK(exported.str().find("\\\"quoted\\\"\"]") != std::string::npos);
+    CHECK(exported.str().find("1. e4 *") != std::string::npos);
+}
+
+TEST_CASE("Parallel import finds every game boundary that sequential reading would")
+{
+    Area area;
+    // Each pattern hides text that looks like a game boundary where the reader must not split.
+    const std::array<std::string, 9> patterns{
+        "[White \"@\"]\n[Event \"{ ; \\\" \\\\ 1-0 [\"]\n\n1.e4 e5 2.Nf3 1-0\n\n",
+        "[White \"@\"]\n{ between tags\n[Event \"fake\"]\n1.e4 *\n}\n[Black \"x\"]\n\n1.d4 *\n\n",
+        "[White \"@\"]\n\n1.e4 (1.d4 d5) e5 1/2-1/2 {after [White \"fake\"] 1-0} ; line [White \"fake\"] *\n",
+        "[White \"@\"]\n%[White \"escaped\"] 1-0\n1.c4 $1*\n",
+        "1.d4 d5 0-1\n",
+        "[White \"@\"]\r\r1.Nf3 *\r",
+        "[White \"@\"] 1.e4 0-1 ",
+        "[White \"@\"]\n1.e4 { unclosed in a comment ( } e5 $14 0-1\n\n",
+        "[White \"@\"]\n[Annotator \"a\\\\\"]\n1.e4 1-0\n"};
+    std::string corpus;
+    std::vector<std::string> whites;
+    std::minstd_rand random(42);
+    // Exceed the importer's 1 MiB read block so that patterns also straddle reads.
+    while (corpus.size() < 1280 * 1024) {
+        for (const auto& pattern : patterns) {
+            auto game = pattern;
+            std::string name;
+            if (const auto marker = game.find('@'); marker != std::string::npos) {
+                name = "G" + std::to_string(whites.size());
+                game.replace(marker, 1, name);
+            }
+            corpus += game;
+            whites.push_back(name);
+            // Batches hold 256 games. Add a random number of plain games so that batch cuts land everywhere in the patterns.
+            for (auto filler = random() % 7; filler != 0; --filler) {
+                whites.push_back("G" + std::to_string(whites.size()));
+                corpus += "[White \"" + whites.back() + "\"]\n1.e4 *\n\n";
+            }
+        }
+    }
+    std::istringstream source(corpus);
+    const auto database = area.path / "patterns.ocdb";
+    const auto imported = chesscore::import_pgn(source, database);
+    INFO((imported ? "" : imported.error()));
+    REQUIRE(imported == whites.size());
+
+    const std::array sources{chesscore::open_game_source(database).value()};
+    const auto columns = chesscore::game_columns();
+    const auto white = static_cast<std::size_t>(std::ranges::find(columns, "White", &chesscore::GameColumn::tag) - columns.begin());
+    const auto page = chesscore::game_table_page(sources, 0, static_cast<std::uint32_t>(whites.size()));
+    REQUIRE(page);
+    REQUIRE(page->size() == whites.size());
+    for (std::size_t i = 0; i < whites.size(); ++i) {
+        INFO(i);
+        REQUIRE(page->at(i).at(white) == whites[i]);
+    }
+}
+
+TEST_CASE("Parallel import reports the earliest failing game")
+{
+    Area area;
+    std::string corpus;
+    for (unsigned i = 1; i <= 700; ++i) {
+        corpus += "[White \"" + std::to_string(i) + "\"]\n";
+        corpus += i == 10 ? "1.e5 *\n\n" : i == 600 ? "1.e4 {unterminated\n\n" : "1.e4 *\n\n";
+    }
+    std::istringstream source(corpus);
+    const auto result = chesscore::import_pgn(source, area.path / "errors.ocdb");
+    REQUIRE_FALSE(result);
+    INFO(result.error());
+    REQUIRE(result.error().find("game 10:") != std::string::npos);
+
+    // A percent sign after a result is not an escape line, even where a new batch of games begins.
+    std::string escape;
+    for (unsigned i = 1; i <= 300; ++i) {
+        escape += i == 257 ? "%x\n1.e4 *\n" : "[White \"" + std::to_string(i) + "\"]\n1.e4 * ";
+    }
+    std::istringstream stray(escape);
+    REQUIRE_FALSE(chesscore::import_pgn(stray, area.path / "escape.ocdb"));
+}
+
 TEST_CASE("Clipbase snapshots preserve import order and support paged headers")
 {
     Area area;
@@ -168,4 +265,111 @@ TEST_CASE("Clipbase snapshots preserve import order and support paged headers")
     const auto exportPath = area.path / "saved.pgn";
     REQUIRE(chesscore::export_databases(sources, exportPath) == 601);
     REQUIRE_FALSE(chesscore::export_databases(sources, exportPath));
+
+    // Export formats batches in parallel but must write them in source order.
+    const auto text = contents(exportPath);
+    std::size_t previous = 0;
+    for (const auto* white : {"\"Player 0\"", "\"Player 255\"", "\"Player 256\"", "\"Player 599\"", "\"Last player\""}) {
+        const auto found = text.find(white);
+        REQUIRE(found != std::string::npos);
+        REQUIRE(found >= previous);
+        previous = found;
+    }
+    std::istringstream reimport(text);
+    REQUIRE(chesscore::import_pgn(reimport, area.path / "reimported.ocdb") == 601);
+
+    std::stop_source stop;
+    stop.request_stop();
+    std::ostringstream cancelled;
+    REQUIRE_FALSE(chesscore::export_pgn(first, cancelled, stop.get_token()));
+}
+
+TEST_CASE("Game columns sort every imported batch and keep equal and missing values stable")
+{
+    Area area;
+    const auto first = area.path / "one.ocdb";
+    const auto second = area.path / "two.ocdb";
+    std::ostringstream pgn;
+    for (unsigned i = 0; i < 201; ++i) {
+        pgn << "[White \"Low " << i << "\"]\n[WhiteElo \"999\"]\n[Round \"2.9\"]\n*\n\n";
+    }
+    std::istringstream old(pgn.str());
+    REQUIRE(chesscore::import_pgn(old, first) == 201);
+    std::istringstream recent(R"PGN([White "High"]
+[WhiteElo "2400"]
+[Round "10.1"]
+[ECO "C20"]
+[Opening "King's Pawn"]
+[Variation "Bishop's Opening"]
+
+1.e4 (1.d4 d5) e5 2.Bc4 *
+
+[White "Middle"]
+[WhiteElo "1600"]
+[Round "2.10"]
+[PlyCount "12"]
+
+*
+
+[White "Unrated"]
+[WhiteElo "?"]
+[Round "?"]
+[Board "7"]
+[Variant "Chess960"]
+[SetUp "1"]
+[FEN "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w HAha - 0 1"]
+
+*
+
+[White "Number zero"]
+[Variant "Fischer Random"]
+[FEN "bbqnnrkr/pppppppp/8/8/8/8/PPPPPPPP/BBQNNRKR w HFhf - 0 1"]
+
+*
+)PGN");
+    REQUIRE(chesscore::import_pgn(recent, second) == 4);
+    const std::array sources{chesscore::open_game_source(first).value(), chesscore::open_game_source(second).value()};
+    const auto column = [](std::string_view name) {
+        const auto columns = chesscore::game_columns();
+        const auto found = std::ranges::find(columns, name, &chesscore::GameColumn::tag);
+        REQUIRE(found != columns.end());
+        return static_cast<std::size_t>(found - columns.begin());
+    };
+    const auto round = chesscore::sort_games(sources, column("Round"));
+    REQUIRE(round);
+    REQUIRE(round->ordinal(200, false) == 200);
+    REQUIRE(round->ordinal(201, false) == 202);
+    REQUIRE(round->ordinal(202, false) == 201);
+    REQUIRE(round->ordinal(203, false) == 203);
+    REQUIRE(round->ordinal(203, true) == 203);
+    REQUIRE(round->ordinal(0, true) == 201);
+    REQUIRE(round->ordinal(2, true) == 0);
+    REQUIRE(round->ordinal(202, true) == 200);
+    const auto elo = chesscore::sort_games(sources, column("WhiteElo"));
+    REQUIRE(elo);
+    const auto page = chesscore::game_table_page(sources, 0, 2, &*elo, true);
+    REQUIRE(page);
+    REQUIRE(page->size() == 2);
+    CHECK(page->at(0).at(column("White")) == "High");
+    CHECK(page->at(0).at(column("ECO")) == "C20");
+    CHECK(page->at(0).at(column("Opening")) == "King's Pawn");
+    CHECK(page->at(0).at(column("Variation")) == "Bishop's Opening");
+    CHECK(page->at(0).at(column("PlyCount")) == "3");
+    CHECK(page->at(1).at(column("PlyCount")) == "12");
+    const auto lastPage = chesscore::game_table_page(sources, 203, 200, &*elo, true);
+    REQUIRE(lastPage);
+    REQUIRE(lastPage->size() == 2);
+    CHECK(lastPage->at(0).at(column("WhiteElo")).empty());
+    CHECK(lastPage->at(0).at(column("Board")) == "7");
+    CHECK(lastPage->at(0).at(column("@Chess960")) == "518");
+    CHECK(lastPage->at(1).at(column("@Chess960")) == "0");
+    const auto frc = chesscore::sort_games(sources, column("@Chess960"));
+    REQUIRE(frc);
+    CHECK(frc->ordinal(0, false) == 204);
+    CHECK(frc->ordinal(0, true) == 203);
+    CHECK(frc->ordinal(2, true) == 0);
+
+    std::stop_source stop;
+    stop.request_stop();
+    CHECK_FALSE(chesscore::sort_games(sources, column("Round"), stop.get_token()));
 }

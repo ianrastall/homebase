@@ -1,7 +1,10 @@
 #include "windows.hpp"
 
-#include "theme.hpp"
 #include "book_pane.hpp"
+
+#include <ocdb/game_table_model.hpp>
+
+#include <titania/docking.hpp>
 
 #include <DockManager.h>
 #include <DockWidget.h>
@@ -11,15 +14,20 @@
 #include <QLabel>
 #include <QLocale>
 #include <QMainWindow>
+#include <QMenu>
 #include <QMenuBar>
+#include <QSettings>
+#include <QSpinBox>
 #include <QStandardItemModel>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QTabWidget>
+#include <QTableView>
 #include <QTreeView>
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <memory>
 
 namespace {
 
@@ -122,8 +130,7 @@ void buildDatabases(ads::CDockManager& manager, ocdb::WorkspaceViewModel& viewMo
     databases->setSelectionBehavior(QAbstractItemView::SelectRows);
     QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::clipbaseChanged, databases,
         [count](quint64 games) { count->setText(QLocale().toString(games)); });
-    QObject::connect(databases, &QTreeView::activated, &viewModel,
-        [&viewModel] { viewModel.openWindow(ocdb::WorkspaceViewModel::Window::Database); });
+    QObject::connect(databases, &QTreeView::activated, &viewModel, &ocdb::WorkspaceViewModel::showClipbase);
     manager.setCentralWidget(dock(manager, "databases", QObject::tr("Databases"), databases));
     manager.addDockWidget(ads::LeftDockWidgetArea, dock(manager, "locations", QObject::tr("Locations"),
         emptyPanel(QObject::tr("No locations added"))));
@@ -131,75 +138,186 @@ void buildDatabases(ads::CDockManager& manager, ocdb::WorkspaceViewModel& viewMo
         jobPanel(viewModel)));
 }
 
-QWidget* clipbasePage(ocdb::WorkspaceViewModel& viewModel)
+QPushButton* columnPicker(QWidget* pane, QHeaderView* header, const QList<ocdb::GameTableColumn>& columns)
 {
+    auto* button = new QPushButton(QObject::tr("Columns"), pane);
+    button->setObjectName(QStringLiteral("gameColumns"));
+    auto* menu = new QMenu(button);
+    button->setMenu(menu);
+    QSettings settings;
+    QList<QAction*> actions;
+    for (int i = 0; i < columns.size(); ++i) {
+        const auto& column = columns.at(i);
+        const auto key = QStringLiteral("games/columns/") + column.tag;
+        auto* action = menu->addAction(column.title);
+        actions.push_back(action);
+        action->setCheckable(true);
+        action->setChecked(settings.value(key, column.initiallyVisible).toBool());
+        header->setSectionHidden(i, !action->isChecked());
+        QObject::connect(action, &QAction::toggled, header, [=](bool visible) {
+            if (!visible && header->hiddenSectionCount() == header->count() - 1 && !header->isSectionHidden(i)) {
+                action->setChecked(true);
+                return;
+            }
+            header->setSectionHidden(i, !visible);
+            QSettings().setValue(key, visible);
+        });
+    }
+    menu->addSeparator();
+    auto* reset = menu->addAction(QObject::tr("Restore default columns"));
+    const auto restore = [actions, columns, header] {
+        for (int i = 0; i < columns.size(); ++i) {
+            if (columns.at(i).initiallyVisible) actions.at(i)->setChecked(true);
+        }
+        for (int i = 0; i < columns.size(); ++i) {
+            if (!columns.at(i).initiallyVisible) actions.at(i)->setChecked(false);
+            header->moveSection(header->visualIndex(i), i);
+        }
+    };
+    QObject::connect(reset, &QAction::triggered, header, restore);
+    if (header->hiddenSectionCount() == header->count()) restore();
+    return button;
+}
+
+QWidget* gameTablePane(ocdb::WorkspaceViewModel& viewModel)
+{
+    constexpr auto pageSize = ocdb::WorkspaceViewModel::pageSize;
+    struct Page {
+        quint64 first = 0;
+        quint64 total = 0;
+        QString title;
+        QString status;
+        int orderColumn = -1;
+        bool descending = false;
+    };
+    const auto page = std::make_shared<Page>();
     auto* pane = new QWidget;
     auto* layout = new QVBoxLayout(pane);
-    auto* table = emptyTable({QObject::tr("White"), QObject::tr("Black"), QObject::tr("Result"),
-        QObject::tr("Event"), QObject::tr("Date")});
+    auto* table = new QTableView(pane);
+    table->setObjectName(QStringLiteral("gameTable"));
+    QStringList titles;
+    const auto columns = ocdb::WorkspaceViewModel::gameTableColumns();
+    for (const auto& column : columns) titles.push_back(column.title);
+    auto* model = new ocdb::GameTableModel(std::move(titles), table);
+    table->setModel(model);
+    table->setAlternatingRowColors(true);
+    table->verticalHeader()->hide();
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table->setSelectionBehavior(QAbstractItemView::SelectRows);
-    auto* model = static_cast<QStandardItemModel*>(table->model());
+    auto* header = table->horizontalHeader();
+    header->setSectionsClickable(true);
+    header->setSectionsMovable(true);
+    header->setSortIndicatorShown(false);
+    for (int i = 0; i < columns.size(); ++i) {
+        const auto& tag = columns.at(i).tag;
+        const int width = tag == "White" || tag == "Black" || tag == "Opening" || tag == "Event" ? 185
+            : tag == "PlyCount" || tag == "ECO" || tag == "Round" || tag == "Result" ? 80 : 135;
+        header->resizeSection(i, std::max(width, header->fontMetrics().horizontalAdvance(columns.at(i).title) + 30));
+    }
+
+    auto* toolbar = new QHBoxLayout;
+    auto* source = new QLabel(pane);
+    auto* cancel = new QPushButton(QObject::tr("Cancel sort"), pane);
+    cancel->hide();
+    toolbar->addWidget(source, 1);
+    toolbar->addWidget(cancel);
+    toolbar->addWidget(columnPicker(pane, header, columns));
     auto* navigation = new QHBoxLayout;
     auto* previous = new QPushButton(QObject::tr("Previous page"), pane);
     auto* next = new QPushButton(QObject::tr("Next page"), pane);
+    auto* pageNumber = new QSpinBox(pane);
+    pageNumber->setAccessibleName(QObject::tr("Page number"));
+    pageNumber->setPrefix(QObject::tr("Page "));
+    pageNumber->setMinimum(1);
+    pageNumber->setKeyboardTracking(false);
+    auto* go = new QPushButton(QObject::tr("Go"), pane);
     auto* details = new QLabel(pane);
-    previous->setEnabled(false);
-    next->setEnabled(false);
     navigation->addWidget(details, 1);
+    navigation->addWidget(pageNumber);
+    navigation->addWidget(go);
     navigation->addWidget(previous);
     navigation->addWidget(next);
+    layout->addLayout(toolbar);
     layout->addWidget(table, 1);
     layout->addLayout(navigation);
 
-    constexpr auto pageSize = ocdb::WorkspaceViewModel::pageSize;
-    const auto load = [=, &viewModel](quint64 first) {
-        pane->setProperty("pageFirst", QVariant::fromValue(first));
-        previous->setEnabled(false);
-        next->setEnabled(false);
-        viewModel.loadClipbasePage(first);
+    const auto refreshNavigation = [=](bool busy) {
+        const auto pages = page->total == 0 ? 1 : (page->total - 1) / pageSize + 1;
+        pageNumber->setMaximum(static_cast<int>(pages));
+        pageNumber->setValue(static_cast<int>(page->first / pageSize + 1));
+        pageNumber->setEnabled(!busy && pages > 1);
+        go->setEnabled(pageNumber->isEnabled());
+        previous->setEnabled(!busy && page->first != 0);
+        next->setEnabled(!busy && page->first + pageSize < page->total);
+        header->setSectionsClickable(!busy && page->total > 0);
     };
-    QObject::connect(previous, &QPushButton::clicked, pane, [=] {
-        const auto first = pane->property("pageFirst").toULongLong();
-        load(first >= pageSize ? first - pageSize : 0);
+    const auto showOrder = [=] {
+        if (page->orderColumn >= 0) {
+            header->setSortIndicator(page->orderColumn, page->descending ? Qt::DescendingOrder : Qt::AscendingOrder);
+        }
+        header->setSortIndicatorShown(page->orderColumn >= 0);
+    };
+    QObject::connect(header, &QHeaderView::sectionClicked, pane, [=, &viewModel](int column) {
+        showOrder();
+        viewModel.sortGameTable(column, page->orderColumn == column && !page->descending);
     });
-    QObject::connect(next, &QPushButton::clicked, pane, [=] {
-        load(pane->property("pageFirst").toULongLong() + pageSize);
+    QObject::connect(cancel, &QPushButton::clicked, &viewModel, &ocdb::WorkspaceViewModel::cancelGameTableWork);
+    QObject::connect(previous, &QPushButton::clicked, pane, [=, &viewModel] {
+        viewModel.loadGameTablePage(page->first - pageSize);
     });
-    QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::clipbaseChanged, pane, [=](quint64 games) {
-        load(games == 0 ? 0 : ((games - 1) / pageSize) * pageSize);
+    QObject::connect(next, &QPushButton::clicked, pane, [=, &viewModel] {
+        viewModel.loadGameTablePage(page->first + pageSize);
     });
-    QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::clipbasePageReady, pane,
-        [=, &viewModel](quint64 first, const QList<QStringList>& rows, const QString& error) {
-            model->removeRows(0, model->rowCount());
-            for (const auto& row : rows) {
-                QList<QStandardItem*> items;
-                for (const auto& cell : row) {
-                    items.push_back(new QStandardItem(cell));
-                }
-                model->appendRow(items);
-            }
-            const auto total = viewModel.clipbaseGames();
-            if (!error.isEmpty()) {
-                details->setText(error);
-            } else if (total == 0) {
-                details->setText(QObject::tr("Clipbase is empty"));
-            } else {
-                const QLocale locale;
-                details->setText(QObject::tr("Games %1–%2 of %3").arg(locale.toString(first + 1),
-                    locale.toString(first + static_cast<quint64>(rows.size())), locale.toString(total)));
-            }
-            previous->setEnabled(first != 0);
-            next->setEnabled(first + pageSize < total);
-        });
+    const auto jump = [=, &viewModel] {
+        viewModel.loadGameTablePage(static_cast<quint64>(pageNumber->value() - 1) * pageSize);
+    };
+    QObject::connect(go, &QPushButton::clicked, pane, jump);
+    QObject::connect(pageNumber, &QSpinBox::returnPressed, pane, jump);
+    QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::gameTableSource, pane, [=](const QString& title, quint64 games) {
+        page->title = title;
+        page->total = games;
+        source->setText(title);
+    });
+    QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::gameTableOrder, pane, [=](int column, bool descending) {
+        page->orderColumn = column;
+        page->descending = descending;
+        showOrder();
+    });
+    QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::gameTableBusy, pane, [=](bool busy, bool sorting) {
+        refreshNavigation(busy);
+        cancel->setVisible(busy && sorting);
+        details->setText(busy ? sorting ? QObject::tr("Sorting games…") : QObject::tr("Loading games…") : page->status);
+    });
+    QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::gameTableScan, pane, [=](quint64 scanned, quint64 total) {
+        const QLocale locale;
+        details->setText(scanned == total ? QObject::tr("Ordering %1 games…").arg(locale.toString(total))
+            : QObject::tr("Sorting games · %1 of %2 scanned").arg(locale.toString(scanned), locale.toString(total)));
+    });
+    QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::gameTablePageReady, pane,
+        [=](quint64 first, const QList<QStringList>& rows, const QString& error) {
+        if (!error.isEmpty()) {
+            page->status = error;
+            details->setText(error);
+            return;
+        }
+        page->first = first;
+        model->setPage(rows);
+        table->scrollToTop();
+        const QLocale locale;
+        page->status = page->total == 0 ? QObject::tr("%1 is empty").arg(page->title)
+            : QObject::tr("Games %1–%2 of %3").arg(locale.toString(first + 1),
+                locale.toString(first + static_cast<quint64>(rows.size())), locale.toString(page->total));
+    });
+    details->setText(QObject::tr("Loading games…"));
+    refreshNavigation(true);
     const auto games = viewModel.clipbaseGames();
-    load(games == 0 ? 0 : ((games - 1) / pageSize) * pageSize);
+    viewModel.loadGameTablePage(games == 0 ? 0 : ((games - 1) / pageSize) * pageSize);
     return pane;
 }
 
 void buildDatabase(ads::CDockManager& manager, ocdb::WorkspaceViewModel& viewModel)
 {
-    manager.setCentralWidget(dock(manager, "databaseContents", QObject::tr("Clipbase"), clipbasePage(viewModel)));
+    manager.setCentralWidget(dock(manager, "databaseContents", QObject::tr("Games"), gameTablePane(viewModel)));
     manager.addDockWidget(ads::BottomDockWidgetArea, dock(manager, "jobs", QObject::tr("Jobs"), jobPanel(viewModel)));
 }
 
@@ -232,7 +350,7 @@ void ocdb::ui::buildWindow(QMainWindow& window, WorkspaceViewModel::Window kind,
 {
     auto* manager = new ads::CDockManager(&window);
     window.setCentralWidget(manager);
-    styleDockManager(*manager);
+    titania::styleDockManager(*manager);
 
     using Window = WorkspaceViewModel::Window;
     switch (kind) {

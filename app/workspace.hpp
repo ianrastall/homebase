@@ -6,6 +6,11 @@
 #include <memory>
 
 class QMainWindow;
+class QMenu;
+
+namespace titania {
+class SettingsWindow;
+}
 
 namespace ocdb::ui {
 
@@ -22,9 +27,12 @@ private:
     void showWindow(Window kind);
     std::unique_ptr<QMainWindow> createWindow(Window kind);
     void addImportMenu(QMainWindow& window);
+    void addFileCommands(QMenu& file);
+    void showSettings();
 
     WorkspaceViewModel& viewModel_;
     std::array<std::unique_ptr<QMainWindow>, 5> windows_;
+    std::unique_ptr<titania::SettingsWindow> settings_;
 };
 
 }

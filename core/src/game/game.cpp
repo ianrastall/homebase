@@ -24,6 +24,23 @@ std::string_view result_text(Result result)
     return values.at(static_cast<std::size_t>(result));
 }
 
+std::string normalized_variant(std::string_view name)
+{
+    std::string normalized;
+    for (const unsigned char c : name) {
+        if (c != ' ' && c != '-' && c != '_') {
+            normalized += static_cast<char>(std::tolower(c));
+        }
+    }
+    return normalized;
+}
+
+bool is_chess960(std::string_view normalized)
+{
+    return normalized == "chess960" || normalized == "fischerandom" ||
+        normalized == "fischerrandom" || normalized == "frc";
+}
+
 std::uint16_t encode_move(chess::Move move)
 {
     using chess::Move;
@@ -43,13 +60,8 @@ Replay::Replay(const Tags& tags)
 {
     const auto variant = tag(tags, "Variant");
     const auto fen = tag(tags, "FEN");
-    std::string normalized;
-    for (const unsigned char c : variant) {
-        if (c != ' ' && c != '-' && c != '_') {
-            normalized += static_cast<char>(std::tolower(c));
-        }
-    }
-    const bool chess960 = normalized == "chess960" || normalized == "fischerandom" || normalized == "fischerrandom" || normalized == "frc";
+    const auto normalized = normalized_variant(variant);
+    const bool chess960 = is_chess960(normalized);
     if (!normalized.empty() && normalized != "standard" && normalized != "chess" && !chess960) {
         throw std::runtime_error("unsupported Variant: " + std::string(variant));
     }
@@ -97,21 +109,48 @@ chess::Move Replay::decode_move(std::uint16_t code) const
     return Move::make<Move::NORMAL>(from, to);
 }
 
-void Replay::play(chess::Move move)
+bool Replay::legal(chess::Move move) const
 {
     if (move == chess::Move::NULL_MOVE) {
-        if (board_.inCheck()) {
-            throw std::runtime_error("analysis null move while in check");
-        }
-        board_.makeNullMove();
-        preceding_ = move;
-        return;
+        return !board_.inCheck();
     }
-    if (move == chess::Move::NO_MOVE || board_.at<chess::PieceType>(move.to()) == chess::PieceType::KING || !board_.isLegal(move)) {
+    return move != chess::Move::NO_MOVE && board_.at<chess::PieceType>(move.to()) != chess::PieceType::KING &&
+        board_.isLegal(move);
+}
+
+void Replay::apply(chess::Move move)
+{
+    if (move == chess::Move::NULL_MOVE) {
+        board_.makeNullMove();
+    } else {
+        board_.makeMove(move);
+    }
+    preceding_ = move;
+}
+
+void Replay::play(chess::Move move)
+{
+    if (!legal(move)) {
+        throw std::runtime_error(move == chess::Move::NULL_MOVE ? "analysis null move while in check" : "illegal move");
+    }
+    apply(move);
+}
+
+chess::Move Replay::play_san(std::string_view san)
+{
+    if (san == "Z0" || san == "--") {
+        const chess::Move move(chess::Move::NULL_MOVE);
+        play(move);
+        return move;
+    }
+    // parseSan returns either a verified legal candidate or NO_MOVE.
+    const auto move = chess::uci::parseSan(board_, san);
+    if (move == chess::Move::NO_MOVE || board_.at<chess::PieceType>(move.to()) == chess::PieceType::KING) {
         throw std::runtime_error("illegal move");
     }
     board_.makeMove(move);
     preceding_ = move;
+    return move;
 }
 
 void Replay::branch()
