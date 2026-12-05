@@ -33,7 +33,7 @@ For **Make Book from PGN**, choose a compatible Windows Polyglot executable once
 
 ## Windows build
 
-Homebase is a [Titania](../README.md) app. It builds with the shared toolchain in `D:\titania\toolchain` (MSVC 14.52, Qt 6.12.1, CMake, Ninja and vcpkg) and fetches `titania-ui` at a pinned tag from `../titania-ui`, which supplies the theme, Settings, About, docking, build conventions and installer tooling. CMake also fetches the pinned Qt Advanced Docking System source at first configure.
+Homebase is a [Titania](../README.md) app. It builds with the shared toolchain in `D:\titania\toolchain` (MSVC 14.52, Qt 6.12.1, CMake, Ninja and vcpkg) and fetches [`titania-ui`](https://github.com/ianrastall/titania-ui) at a pinned tag from GitHub, which supplies the theme, Settings, About, docking, build conventions and installer tooling. CMake also fetches the pinned Qt Advanced Docking System source at first configure.
 
 ```powershell
 . D:\titania\toolchain\Enter-Toolchain.ps1

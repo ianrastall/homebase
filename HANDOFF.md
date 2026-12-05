@@ -64,7 +64,7 @@ The repository moved from `D:\homebase` to `D:\titania\homebase` with its histor
 
 ## titania-ui adoption on December 4, 2026
 
-Homebase builds on `titania-ui` v0.2.0, fetched by tag from `../titania-ui`.
+Homebase builds on `titania-ui` v0.2.0, fetched by tag from https://github.com/ianrastall/titania-ui, so a clone of Homebase builds on its own. Set `TITANIA_UI_REPOSITORY` to fetch from another copy, or `FETCHCONTENT_SOURCE_DIR_TITANIA_UI` to build against a working copy.
 
 - The build uses `titania_configure_project`, `titania_set_warnings` and `titania_add_app`. Executables, DLLs and tests now land in `build/<preset>/bin`. `TITANIA_BUILD_GUI` and `TITANIA_REQUIRE_MSVC_1452` replace the `OCDB_` options. The ADS fetch and its patch moved into `titania::ui_docking`. The executable gains a version resource; its icon is the default window icon.
 - `app/theme.*` is gone. The theme now follows the Windows accent by default instead of the fixed teal, with **File > Settings** (Ctrl+,) in every window to choose a custom accent. **File > Exit** closes the workspace. **Help > About Homebase** is the shared Titania dialog.
