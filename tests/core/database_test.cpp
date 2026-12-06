@@ -7,6 +7,7 @@
 #include <array>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <random>
 #include <sstream>
@@ -372,4 +373,96 @@ TEST_CASE("Game columns sort every imported batch and keep equal and missing val
     std::stop_source stop;
     stop.request_stop();
     CHECK_FALSE(chesscore::sort_games(sources, column("Round"), stop.get_token()));
+}
+
+TEST_CASE("Quick filters compose across sources and keep game ordering and paging")
+{
+    Area area;
+    const auto first = area.path / "first.ocdb";
+    const auto second = area.path / "second.ocdb";
+    std::istringstream pgn(R"PGN([Event "City Open"]
+[Date "2024.??.??"]
+[White "Iván Example"]
+[WhiteElo "900"]
+*
+
+[Event "Club Open"]
+[Date "2024.01.02"]
+[White "Iván Example"]
+*
+
+[Event "City Open"]
+[Date "????.??.??"]
+[Black "Iván Example"]
+*
+)PGN");
+    REQUIRE(chesscore::import_pgn(pgn, first) == 3);
+    std::istringstream later(R"PGN([Event "City Open"]
+[Date "2024.02.01"]
+[White "Player Two"]
+[Black "Iván Example"]
+[WhiteElo "2300"]
+*
+)PGN");
+    REQUIRE(chesscore::import_pgn(later, second) == 1);
+
+    const std::array sources{chesscore::open_game_source(first).value(), chesscore::open_game_source(second).value()};
+    const auto selection = chesscore::filter_games(sources, {"example", "CITY", "2024"});
+    REQUIRE(selection);
+    CHECK(*selection == chesscore::GameSelection{0, 3});
+#ifdef _WIN32
+    const auto unicode = chesscore::filter_games(sources, {"IVÁN", {}, {}});
+    REQUIRE(unicode);
+    CHECK(*unicode == chesscore::GameSelection{0, 1, 2, 3});
+#endif
+    const auto columns = chesscore::game_columns();
+    const auto elo = std::ranges::find(columns, "WhiteElo", &chesscore::GameColumn::tag);
+    REQUIRE(elo != columns.end());
+    const auto order = chesscore::sort_games(sources, static_cast<std::size_t>(elo - columns.begin()), {}, {}, &*selection);
+    REQUIRE(order);
+    const auto page = chesscore::game_table_page(sources, 0, 1, &*order, true, {}, &*selection);
+    REQUIRE(page);
+    REQUIRE(page->size() == 1);
+    CHECK(page->front().front() == "Player Two");
+    const auto next = chesscore::game_table_page(sources, 1, 1, &*order, true, {}, &*selection);
+    REQUIRE(next);
+    REQUIRE(next->size() == 1);
+    CHECK(next->front().front() == "Iván Example");
+
+    const auto empty = chesscore::filter_games(sources, {{}, {}, "2022"});
+    REQUIRE(empty);
+    CHECK(empty->empty());
+    CHECK_FALSE(chesscore::filter_games(sources, {{}, {}, "202"}));
+    std::stop_source stop;
+    CHECK_FALSE(chesscore::filter_games(sources, {"example", {}, {}}, stop.get_token(),
+        [&](std::uint64_t scanned, std::uint64_t total) { if (scanned == total) stop.request_stop(); }));
+}
+
+TEST_CASE("File export publishes only complete output and preserves an existing file")
+{
+    Area area;
+    const auto first = area.path / "first.ocdb";
+    const auto second = area.path / "second.ocdb";
+    std::istringstream pgn("[White \"First\"]\n1.e4 *\n");
+    std::istringstream later("[White \"Second\"]\n1.d4 *\n");
+    REQUIRE(chesscore::import_pgn(pgn, first) == 1);
+    REQUIRE(chesscore::import_pgn(later, second) == 1);
+    const auto destination = area.path / "export.pgn";
+    const std::array missing{first, area.path / "missing.ocdb"};
+    CHECK_FALSE(chesscore::export_databases(missing, destination));
+    CHECK_FALSE(fs::exists(destination));
+
+    std::stop_source stop;
+    stop.request_stop();
+    CHECK_FALSE(chesscore::export_databases(std::span(&first, 1), destination, stop.get_token()));
+    CHECK_FALSE(fs::exists(destination));
+
+    auto concurrent = std::async(std::launch::async, [&] { return chesscore::export_databases(std::span(&first, 1), destination); });
+    const auto other = chesscore::export_databases(std::span(&second, 1), destination);
+    const auto result = concurrent.get();
+    REQUIRE(result.has_value() != other.has_value());
+    CHECK(contents(destination).contains(result ? "First" : "Second"));
+    for (const auto& entry : fs::directory_iterator(area.path)) {
+        CHECK_FALSE(entry.path().filename().string().starts_with(".homebase-export-"));
+    }
 }

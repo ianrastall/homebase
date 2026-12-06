@@ -71,3 +71,25 @@ Homebase builds on `titania-ui` v0.2.0, fetched by tag from https://github.com/i
 - Settings moved from `HKCU\Software\Homebase\Homebase` to `HKCU\Software\Titania\Homebase`. The first start copies the old values (column choices, the Polyglot path) once and leaves the old key in place.
 - `installer/build.ps1` uses `Build-TitaniaInstaller.ps1` with the same AppId, AppUserModelID, setup name and payload. Setup prefers `D:\Homebase` when drive D exists, otherwise `%LOCALAPPDATA%\Programs\Homebase`; an upgrade keeps the existing folder. `installer/test.ps1` replaces `build/Verify-HomebaseSetup.ps1`.
 - A `style.check` test now covers `app` and `viewmodels`. Both presets passed all six tests, and `HomebaseSetup.exe` 0.4.0 built.
+
+## 0.5.0 stabilization and database filters on December 6, 2026
+
+- File exports from Clipbase and the CLI stage PGN in the destination folder and publish only after the file closes successfully. A failed or cancelled export leaves the destination unpublished. Concurrent exports to the same destination preserve the first complete output. Force-terminating an active export left the destination unpublished, and retrying it produced the expected PGN. Streaming to stdout still writes games incrementally.
+- The Games pane filters saved databases and Clipbase by either player, event, and PGN date year. Filtering, sorting, and paging share the same source order, and the view model reuses the selection when paging or reversing a sort. Cancelling preserves the last successful page. An import into Clipbase leaves a saved database open.
+- Both Windows presets passed all six checks. The headless Release build passed all three checks. The 0.5.0 installer upgraded `D:\Homebase`. The Start shortcut targets that folder, carries `Homebase.OpenChessDb`, and the installed app and CLI run with the Qt SDK off `PATH`.
+
+Release measurements on the same 16-thread Windows workstation, using warm file caches and the median of three timed runs per build:
+
+| Workload | 0.4.0 | 0.5.0 |
+| --- | ---: | ---: |
+| Import, 130 MB Cuba prefix, 129,558 games | 0.58 s | 0.57 s |
+| Export, 129,558 games | 0.60 s | 0.62 s |
+| Sort, 12.9 million-game synthetic fixture, White Elo | 0.88 s | 0.86 s |
+| Filter the same fixture by player, event, and year | | 0.78 s |
+| Sort the resulting 258,000 games by White Elo | | 0.41 s |
+
+The Cuba imports produced identical hashes for all three database files across runs. Exported PGNs were also byte-identical. The full-table sort produced the same order and tie groups, and all 258,000 selected ordinals and their sorted order matched independently derived results. A cold baseline sort took 82 seconds on the same fixture, so the warm timings do not describe first access from storage.
+
+The multi-million-game check used `D:\pgn\twic\twic_collection.pgn`. The original stopped at a forfeit recorded as `(+)-(-)`. For the benchmark, pgn-extract 22-07 normalized a copy in ten game-aligned slices. The benchmark selected standard starting positions and main lines with consistent result tags and terminators. This produced 3,609,027 games from 3,289,851,253 input bytes. Release imported them in 32.709 s, reopened and exported them in 36.929 s, and reimported the export in 40.875 s. The original and reimported databases had identical SHA-256 hashes for `header.bin`, `games.idx`, and `moves.dat`. The raw archive still requires normalization and result cleanup for a full import.
+
+Phase 3 continues with the Players and Tournaments tabs and a game preview. Keep the storage format provisional until the header layout and move codec comparison are complete.

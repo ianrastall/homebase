@@ -102,7 +102,7 @@ void ocdb::WorkspaceViewModel::startImport(const QString& source, const QString&
                 emit importingChanged(false);
                 emit importFinished(ok, !ok && stop.stop_requested() ? tr("Import cancelled.") : message);
                 if (ok && clipbase) {
-                    showClipbase();
+                    refreshClipbaseAfterImport();
                 }
             }, Qt::QueuedConnection);
         });
@@ -135,13 +135,20 @@ void ocdb::WorkspaceViewModel::writeClipbase(const QString& destination, bool as
     }
     try {
         importWorker_ = std::jthread([this, sources = std::move(sources), destination, asPgn](std::stop_token stop) {
-            const std::filesystem::path target(destination.toStdWString());
-            const auto result = asPgn ? chesscore::export_databases(sources, target, stop) : chesscore::save_databases(sources, target, stop);
-            QMetaObject::invokeMethod(this, [this, result, destination] {
+            bool ok = false;
+            QString message;
+            try {
+                const std::filesystem::path target(destination.toStdWString());
+                const auto result = asPgn ? chesscore::export_databases(sources, target, stop) : chesscore::save_databases(sources, target, stop);
+                ok = result.has_value();
+                message = result ? tr("Wrote %1 games to %2.").arg(*result).arg(destination) : QString::fromUtf8(result.error());
+            } catch (const std::exception& error) {
+                message = QString::fromUtf8(error.what());
+            }
+            QMetaObject::invokeMethod(this, [this, ok, message, stop] {
                 importing_ = false;
                 emit importingChanged(false);
-                emit clipbaseOutputFinished(result.has_value(), result ? tr("Wrote %1 games to %2.").arg(*result).arg(destination)
-                    : QString::fromUtf8(result.error()));
+                emit clipbaseOutputFinished(ok, !ok && stop.stop_requested() ? tr("Operation cancelled.") : message);
             }, Qt::QueuedConnection);
         });
         importing_ = true;

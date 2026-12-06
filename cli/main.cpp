@@ -62,20 +62,7 @@ int export_games(const path& database, const path& destination)
         }
         return report(result, "Exported");
     }
-    std::ofstream file(destination, std::ios::binary | std::ios::noreplace);
-    if (!file) {
-        throw std::runtime_error("cannot create output PGN; check whether it already exists");
-    }
-    auto result = chesscore::export_pgn(database, file);
-    file.close();
-    if (!result || !file) {
-        std::error_code cleanup_error;
-        std::filesystem::remove(destination, cleanup_error);
-        if (result) {
-            throw std::runtime_error("cannot finish writing output PGN");
-        }
-    }
-    return report(result, "Exported");
+    return report(chesscore::export_databases(std::span(&database, 1), destination), "Exported");
 }
 
 int run(std::span<const path> args)

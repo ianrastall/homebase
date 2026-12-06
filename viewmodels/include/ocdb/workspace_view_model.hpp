@@ -28,6 +28,8 @@ public:
     Q_ENUM(Window)
     enum class PgnTextEncoding { utf8, latin1, mixed_utf8_windows1252 };
     Q_ENUM(PgnTextEncoding)
+    enum class GameTableWork { Loading, Sorting, Filtering };
+    Q_ENUM(GameTableWork)
 
     explicit WorkspaceViewModel(QObject* parent = nullptr);
     ~WorkspaceViewModel() override;
@@ -49,6 +51,7 @@ public slots:
     void showClipbase();
     void openGameDatabase(const QString& directory);
     void sortGameTable(int column, bool descending);
+    void filterGameTable(const QString& player, const QString& event, const QString& year);
     void cancelGameTableWork();
 
 signals:
@@ -60,10 +63,11 @@ signals:
     void clipbaseChanged(quint64 games);
     void gameTablePageReady(quint64 first, const QList<QStringList>& rows, const QString& error);
     void clipbaseOutputFinished(bool ok, const QString& message);
-    void gameTableSource(const QString& title, quint64 games);
-    void gameTableBusy(bool busy, bool sorting);
-    void gameTableScan(quint64 scanned, quint64 total);
+    void gameTableSource(const QString& title, quint64 games, quint64 sourceGames);
+    void gameTableBusy(bool busy, GameTableWork work);
+    void gameTableScan(quint64 scanned, quint64 total, GameTableWork work);
     void gameTableOrder(int column, bool descending);
+    void gameTableFilter(const QString& player, const QString& event, const QString& year);
 
 private:
     struct ClipBatch {
@@ -73,7 +77,8 @@ private:
 
     void startImport(const QString& source, const QString& destination, PgnTextEncoding encoding, bool clipbase);
     void writeClipbase(const QString& destination, bool asPgn);
-    void requestGameTable(quint64 first, const QString& open = {});
+    void requestGameTable(quint64 first, const QString& open = {}, bool switchToClipbase = false);
+    void refreshClipbaseAfterImport();
     void runGameTableRequest();
 
     struct GameTableState;

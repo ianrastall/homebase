@@ -12,10 +12,12 @@
 #include <QHeaderView>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLineEdit>
 #include <QLocale>
 #include <QMainWindow>
 #include <QMenu>
 #include <QMenuBar>
+#include <QRegularExpressionValidator>
 #include <QSettings>
 #include <QSpinBox>
 #include <QStandardItemModel>
@@ -181,14 +183,17 @@ QPushButton* columnPicker(QWidget* pane, QHeaderView* header, const QList<ocdb::
 
 QWidget* gameTablePane(ocdb::WorkspaceViewModel& viewModel)
 {
+    using Work = ocdb::WorkspaceViewModel::GameTableWork;
     constexpr auto pageSize = ocdb::WorkspaceViewModel::pageSize;
     struct Page {
         quint64 first = 0;
         quint64 total = 0;
+        quint64 sourceTotal = 0;
         QString title;
         QString status;
         int orderColumn = -1;
         bool descending = false;
+        bool busy = false;
     };
     const auto page = std::make_shared<Page>();
     auto* pane = new QWidget;
@@ -217,11 +222,28 @@ QWidget* gameTablePane(ocdb::WorkspaceViewModel& viewModel)
 
     auto* toolbar = new QHBoxLayout;
     auto* source = new QLabel(pane);
-    auto* cancel = new QPushButton(QObject::tr("Cancel sort"), pane);
+    auto* cancel = new QPushButton(QObject::tr("Cancel"), pane);
     cancel->hide();
     toolbar->addWidget(source, 1);
     toolbar->addWidget(cancel);
     toolbar->addWidget(columnPicker(pane, header, columns));
+    auto* filters = new QHBoxLayout;
+    const auto filterField = [pane, filters](const QString& name, const QString& hint, int stretch) {
+        auto* field = new QLineEdit(pane);
+        field->setAccessibleName(name);
+        field->setPlaceholderText(name);
+        field->setToolTip(hint);
+        filters->addWidget(field, stretch);
+        return field;
+    };
+    auto* player = filterField(QObject::tr("Player"), QObject::tr("Name contains this text as White or Black"), 2);
+    auto* event = filterField(QObject::tr("Event"), QObject::tr("Event name contains this text"), 2);
+    auto* year = filterField(QObject::tr("Year"), QObject::tr("Four-digit year from the game date"), 1);
+    year->setValidator(new QRegularExpressionValidator(QRegularExpression(QStringLiteral("([0-9]{4})?")), year));
+    auto* apply = new QPushButton(QObject::tr("Apply filters"), pane);
+    auto* clear = new QPushButton(QObject::tr("Clear filters"), pane);
+    filters->addWidget(apply);
+    filters->addWidget(clear);
     auto* navigation = new QHBoxLayout;
     auto* previous = new QPushButton(QObject::tr("Previous page"), pane);
     auto* next = new QPushButton(QObject::tr("Next page"), pane);
@@ -238,10 +260,18 @@ QWidget* gameTablePane(ocdb::WorkspaceViewModel& viewModel)
     navigation->addWidget(previous);
     navigation->addWidget(next);
     layout->addLayout(toolbar);
+    layout->addLayout(filters);
     layout->addWidget(table, 1);
     layout->addLayout(navigation);
 
+    const auto refreshFilters = [=] {
+        const bool available = !page->busy && page->sourceTotal > 0;
+        for (auto* field : {player, event, year}) field->setEnabled(available);
+        apply->setEnabled(available && year->hasAcceptableInput());
+        clear->setEnabled(available && (!player->text().isEmpty() || !event->text().isEmpty() || !year->text().isEmpty()));
+    };
     const auto refreshNavigation = [=](bool busy) {
+        page->busy = busy;
         const auto pages = page->total == 0 ? 1 : (page->total - 1) / pageSize + 1;
         pageNumber->setMaximum(static_cast<int>(pages));
         pageNumber->setValue(static_cast<int>(page->first / pageSize + 1));
@@ -250,6 +280,7 @@ QWidget* gameTablePane(ocdb::WorkspaceViewModel& viewModel)
         previous->setEnabled(!busy && page->first != 0);
         next->setEnabled(!busy && page->first + pageSize < page->total);
         header->setSectionsClickable(!busy && page->total > 0);
+        refreshFilters();
     };
     const auto showOrder = [=] {
         if (page->orderColumn >= 0) {
@@ -262,6 +293,22 @@ QWidget* gameTablePane(ocdb::WorkspaceViewModel& viewModel)
         viewModel.sortGameTable(column, page->orderColumn == column && !page->descending);
     });
     QObject::connect(cancel, &QPushButton::clicked, &viewModel, &ocdb::WorkspaceViewModel::cancelGameTableWork);
+    for (auto* field : {player, event, year}) QObject::connect(field, &QLineEdit::textChanged, pane, refreshFilters);
+    QObject::connect(apply, &QPushButton::clicked, pane, [=, &viewModel] {
+        viewModel.filterGameTable(player->text(), event->text(), year->text());
+    });
+    QObject::connect(clear, &QPushButton::clicked, pane, [=, &viewModel] {
+        player->clear();
+        event->clear();
+        year->clear();
+        viewModel.filterGameTable({}, {}, {});
+    });
+    QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::gameTableFilter, pane,
+        [=](const QString& playerText, const QString& eventText, const QString& yearText) {
+            player->setText(playerText);
+            event->setText(eventText);
+            year->setText(yearText);
+        });
     QObject::connect(previous, &QPushButton::clicked, pane, [=, &viewModel] {
         viewModel.loadGameTablePage(page->first - pageSize);
     });
@@ -273,9 +320,10 @@ QWidget* gameTablePane(ocdb::WorkspaceViewModel& viewModel)
     };
     QObject::connect(go, &QPushButton::clicked, pane, jump);
     QObject::connect(pageNumber, &QSpinBox::returnPressed, pane, jump);
-    QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::gameTableSource, pane, [=](const QString& title, quint64 games) {
+    QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::gameTableSource, pane, [=](const QString& title, quint64 games, quint64 sourceGames) {
         page->title = title;
         page->total = games;
+        page->sourceTotal = sourceGames;
         source->setText(title);
     });
     QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::gameTableOrder, pane, [=](int column, bool descending) {
@@ -283,15 +331,21 @@ QWidget* gameTablePane(ocdb::WorkspaceViewModel& viewModel)
         page->descending = descending;
         showOrder();
     });
-    QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::gameTableBusy, pane, [=](bool busy, bool sorting) {
+    QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::gameTableBusy, pane, [=](bool busy, Work work) {
         refreshNavigation(busy);
-        cancel->setVisible(busy && sorting);
-        details->setText(busy ? sorting ? QObject::tr("Sorting games…") : QObject::tr("Loading games…") : page->status);
+        cancel->setVisible(busy && work != Work::Loading);
+        const auto activity = work == Work::Filtering ? QObject::tr("Filtering games…")
+            : work == Work::Sorting ? QObject::tr("Sorting games…") : QObject::tr("Loading games…");
+        details->setText(busy ? activity : page->status);
     });
-    QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::gameTableScan, pane, [=](quint64 scanned, quint64 total) {
+    QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::gameTableScan, pane, [=](quint64 scanned, quint64 total, Work work) {
         const QLocale locale;
-        details->setText(scanned == total ? QObject::tr("Ordering %1 games…").arg(locale.toString(total))
-            : QObject::tr("Sorting games · %1 of %2 scanned").arg(locale.toString(scanned), locale.toString(total)));
+        if (work == Work::Filtering) {
+            details->setText(QObject::tr("Filtering games · %1 of %2 scanned").arg(locale.toString(scanned), locale.toString(total)));
+        } else {
+            details->setText(scanned == total ? QObject::tr("Ordering %1 games…").arg(locale.toString(total))
+                : QObject::tr("Sorting games · %1 of %2 scanned").arg(locale.toString(scanned), locale.toString(total)));
+        }
     });
     QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::gameTablePageReady, pane,
         [=](quint64 first, const QList<QStringList>& rows, const QString& error) {
@@ -304,8 +358,12 @@ QWidget* gameTablePane(ocdb::WorkspaceViewModel& viewModel)
         model->setPage(rows);
         table->scrollToTop();
         const QLocale locale;
-        page->status = page->total == 0 ? QObject::tr("%1 is empty").arg(page->title)
-            : QObject::tr("Games %1–%2 of %3").arg(locale.toString(first + 1),
+        if (page->total == 0) {
+            page->status = page->sourceTotal == 0 ? QObject::tr("%1 is empty").arg(page->title) : QObject::tr("No games match the filters");
+            return;
+        }
+        const auto count = page->total == page->sourceTotal ? QObject::tr("Games %1–%2 of %3") : QObject::tr("Matches %1–%2 of %3");
+        page->status = count.arg(locale.toString(first + 1),
                 locale.toString(first + static_cast<quint64>(rows.size())), locale.toString(page->total));
     });
     details->setText(QObject::tr("Loading games…"));

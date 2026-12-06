@@ -17,9 +17,11 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 
 #ifdef _WIN32
@@ -673,44 +675,133 @@ struct TextHash {
 
 // One worker's share of a sort scan. Its keys hold slice-local text IDs until the merge, and 0 means missing.
 struct SortSlice {
-    std::uint64_t first = 0;
-    std::uint64_t last = 0;
     std::unordered_map<std::string, std::uint32_t, TextHash, std::equal_to<>> ids;
     std::vector<const std::string*> text{nullptr};
 };
 
-void scan_slice(std::span<const GameSource> sources, std::span<const std::uint64_t> offsets, std::string_view tag,
-    SortSlice& slice, std::span<std::uint32_t> keys, std::atomic<std::uint64_t>& scanned, std::stop_token stop)
+std::size_t scan_count(std::uint64_t total)
 {
-    HeaderProjection header;
-    std::string derived;
-    std::optional<TableReader> input;
-    auto source = static_cast<std::size_t>(std::ranges::upper_bound(offsets, slice.first) - offsets.begin() - 1);
-    auto reported = slice.first;
-    for (auto game = slice.first; game < slice.last; ++game) {
-        if ((game & 32767) == 0) {
-            if (stop.stop_requested()) throw std::runtime_error("sort cancelled");
-            scanned += game - reported;
-            reported = game;
+    return total == 0 ? 0 : static_cast<std::size_t>(std::clamp<std::uint64_t>(total / 65536, 1, worker_count()));
+}
+
+template<typename Scan>
+void parallel_scan(std::uint64_t total, std::size_t slices, std::stop_token stop, const SortObserver& observer, Scan scan)
+{
+    std::atomic<std::uint64_t> scanned{0};
+    std::stop_source internal_stop;
+    std::stop_callback forward_stop(stop, [&internal_stop] { internal_stop.request_stop(); });
+    std::vector<std::future<void>> jobs;
+    jobs.reserve(slices);
+    try {
+        for (std::size_t i = 0; i < slices; ++i) {
+            jobs.push_back(std::async(std::launch::async, [&, i, work_stop = internal_stop.get_token()] {
+                scan(i, total * i / slices, total * (i + 1) / slices, scanned, work_stop);
+            }));
         }
-        while (game >= offsets[source + 1]) {
-            ++source;
-            input.reset();
+        // Collect slices as they finish so that one failure stops the rest early.
+        for (auto remaining = jobs.size(); remaining != 0;) {
+            for (auto& job : jobs) {
+                if (job.valid() && job.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+                    job.get();
+                    --remaining;
+                }
+            }
+            if (remaining != 0) {
+                if (observer) observer(scanned.load(), total);
+                std::ranges::find_if(jobs, &std::future<void>::valid)->wait_for(std::chrono::milliseconds(100));
+            }
         }
-        if (!input) input.emplace(sources[source]);
-        const auto value = header.sort_value(input->body(game - offsets[source]), tag, derived);
-        if (value.empty()) {
-            keys[game] = 0;
-            continue;
-        }
-        auto found = slice.ids.find(value);
-        if (found == slice.ids.end()) {
-            found = slice.ids.emplace(std::string(value), static_cast<std::uint32_t>(slice.text.size())).first;
-            slice.text.push_back(&found->first);
-        }
-        keys[game] = found->second;
+    } catch (...) {
+        internal_stop.request_stop();
+        throw;
     }
-    scanned += slice.last - reported;
+}
+
+template<typename Selection, typename Visit>
+void scan_rows(std::span<const GameSource> sources, std::span<const std::uint64_t> offsets,
+    std::uint64_t first, std::uint64_t last, Selection selection,
+    std::atomic<std::uint64_t>& scanned, std::stop_token stop, Visit visit)
+{
+    constexpr bool selected = !std::is_same_v<Selection, std::nullptr_t>;
+    const auto ordinal = [selection](std::uint64_t row) -> std::uint64_t {
+        if constexpr (selected) return (*selection)[row];
+        else return row;
+    };
+    auto reported = first;
+    for (auto row = first; row < last;) {
+        if (stop.stop_requested()) throw std::runtime_error("scan cancelled");
+        const auto first_game = ordinal(row);
+        if (first_game >= offsets.back()) throw std::runtime_error("game selection is out of range");
+        const auto source = static_cast<std::size_t>(std::ranges::upper_bound(offsets, first_game) - offsets.begin() - 1);
+        const auto begin = offsets[source];
+        const auto end = offsets[source + 1];
+        const auto last_row = selected ? last : std::min(last, end);
+        TableReader input(sources[source]);
+        for (; row < last_row; ++row) {
+            const auto game = ordinal(row);
+            if constexpr (selected) {
+                if (game < begin || game >= end) break;
+            }
+            if (((row - first) & 32767) == 0) {
+                if (stop.stop_requested()) throw std::runtime_error("scan cancelled");
+                scanned += row - reported;
+                reported = row;
+            }
+            visit(row, input.body(game - begin));
+        }
+    }
+    scanned += last - reported;
+}
+
+class TextFilter {
+public:
+    explicit TextFilter(std::string_view needle) : needle_(needle)
+    {
+#ifdef _WIN32
+        const auto non_ascii = [](char c) { return static_cast<unsigned char>(c) >= 128; };
+        unicode_ = std::ranges::any_of(needle, non_ascii);
+        to_wide(needle, wide_needle_);
+#endif
+    }
+
+    bool matches(std::string_view text)
+    {
+        if (needle_.empty()) return true;
+        if (std::search(text.begin(), text.end(), needle_.begin(), needle_.end(),
+            [](char a, char b) { return folded(a) == folded(b); }) != text.end()) return true;
+#ifdef _WIN32
+        const auto non_ascii = [](char c) { return static_cast<unsigned char>(c) >= 128; };
+        if (!wide_needle_.empty() && (unicode_ || std::ranges::any_of(text, non_ascii)) && to_wide(text, wide_text_)) {
+            return FindNLSStringEx(LOCALE_NAME_INVARIANT, FIND_FROMSTART | NORM_IGNORECASE, wide_text_.data(),
+                static_cast<int>(wide_text_.size()), wide_needle_.data(), static_cast<int>(wide_needle_.size()),
+                nullptr, nullptr, nullptr, 0) >= 0;
+        }
+#endif
+        return false;
+    }
+
+private:
+    std::string_view needle_;
+#ifdef _WIN32
+    static bool to_wide(std::string_view text, std::wstring& wide)
+    {
+        if (text.empty() || text.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) return false;
+        wide.resize(text.size());
+        const auto length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()),
+            wide.data(), static_cast<int>(wide.size()));
+        wide.resize(static_cast<std::size_t>(length));
+        return length != 0;
+    }
+
+    bool unicode_ = false;
+    std::wstring wide_needle_;
+    std::wstring wide_text_;
+#endif
+};
+
+bool matches_year(std::string_view date, std::string_view year)
+{
+    return date.starts_with(year) && (date.size() == year.size() || date[year.size()] == '.');
 }
 
 }
@@ -735,8 +826,51 @@ std::expected<GameSource, std::string> open_game_source(const fs::path& director
     }
 }
 
-std::expected<GameOrder, std::string> sort_games(
-    std::span<const GameSource> sources, std::size_t column, std::stop_token stop, const SortObserver& observer)
+std::expected<GameSelection, std::string> filter_games(std::span<const GameSource> sources, const GameFilter& filter,
+    std::stop_token stop, const SortObserver& observer)
+{
+    try {
+        if (!filter.year.empty() && (filter.year.size() != 4 || !std::ranges::all_of(filter.year, digit))) {
+            throw std::runtime_error("enter a four-digit year");
+        }
+        const auto offsets = source_offsets(sources);
+        const auto total = offsets.back();
+        std::vector<GameSelection> matches(scan_count(total));
+        parallel_scan(total, matches.size(), stop, observer,
+            [&](std::size_t slice, std::uint64_t first, std::uint64_t last, auto& scanned, std::stop_token work_stop) {
+                HeaderProjection header;
+                std::string derived;
+                TextFilter player(filter.player);
+                TextFilter event(filter.event);
+                scan_rows(sources, offsets, first, last, nullptr, scanned, work_stop,
+                    [&](std::uint64_t row, std::string_view body) {
+                        if (!filter.year.empty() && !matches_year(header.sort_value(body, "Date", derived), filter.year)) return;
+                        if (!filter.event.empty() && !event.matches(header.sort_value(body, "Event", derived))) return;
+                        if (!filter.player.empty() && !player.matches(header.sort_value(body, "White", derived)) &&
+                            !player.matches(header.sort_value(body, "Black", derived))) return;
+                        matches[slice].push_back(static_cast<std::uint32_t>(row));
+                    });
+            });
+        if (observer) observer(total, total);
+        if (stop.stop_requested()) throw std::runtime_error("filter cancelled");
+        if (matches.empty()) return GameSelection{};
+        if (matches.size() == 1) return std::move(matches.front());
+        const auto count = std::accumulate(matches.begin(), matches.end(), std::size_t{0},
+            [](std::size_t size, const auto& slice) { return size + slice.size(); });
+        GameSelection selection;
+        selection.reserve(count);
+        for (const auto& slice : matches) {
+            if (stop.stop_requested()) throw std::runtime_error("filter cancelled");
+            selection.append_range(slice);
+        }
+        return selection;
+    } catch (const std::exception& error) {
+        return std::unexpected(error.what());
+    }
+}
+
+std::expected<GameOrder, std::string> sort_games(std::span<const GameSource> sources, std::size_t column,
+    std::stop_token stop, const SortObserver& observer, const GameSelection* selection)
 {
     try {
         const auto columns = game_columns();
@@ -744,59 +878,45 @@ std::expected<GameOrder, std::string> sort_games(
             throw std::runtime_error("unknown game column");
         }
         const auto offsets = source_offsets(sources);
-        const auto total = offsets.back();
+        const auto total = selection ? selection->size() : offsets.back();
         const auto tag = columns[column].tag;
         std::vector<std::uint32_t> keys(static_cast<std::size_t>(total));
 
-        // Scan contiguous slices in parallel. Slices of at least 64K games keep small sorts on one thread.
-        const auto slice_count = total == 0 ? 0 : std::clamp<std::uint64_t>(total / 65536, 1, worker_count());
-        std::vector<SortSlice> slices(static_cast<std::size_t>(slice_count));
-        for (std::size_t i = 0; i < slices.size(); ++i) {
-            slices[i].first = total * i / slice_count;
-            slices[i].last = total * (i + 1) / slice_count;
-        }
-        std::atomic<std::uint64_t> scanned{0};
-        std::stop_source internal_stop;
-        std::stop_callback forward_stop(stop, [&internal_stop] { internal_stop.request_stop(); });
-        {
-            std::vector<std::future<void>> scans;
-            try {
-                for (auto& slice : slices) {
-                    scans.push_back(std::async(std::launch::async, [&, work_stop = internal_stop.get_token()] {
-                        scan_slice(sources, offsets, tag, slice, keys, scanned, work_stop);
-                    }));
-                }
-                // Collect slices as they finish so that one failure stops the rest early.
-                for (auto remaining = scans.size(); remaining != 0;) {
-                    for (auto& scan : scans) {
-                        if (scan.valid() && scan.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-                            scan.get();
-                            --remaining;
-                        }
+        std::vector<SortSlice> slices(scan_count(total));
+        parallel_scan(total, slices.size(), stop, observer,
+            [&](std::size_t index, std::uint64_t first, std::uint64_t last, auto& scanned, std::stop_token work_stop) {
+                auto& slice = slices[index];
+                HeaderProjection header;
+                std::string derived;
+                const auto visit = [&](std::uint64_t row, std::string_view body) {
+                    const auto value = header.sort_value(body, tag, derived);
+                    if (value.empty()) return;
+                    auto found = slice.ids.find(value);
+                    if (found == slice.ids.end()) {
+                        found = slice.ids.emplace(std::string(value), static_cast<std::uint32_t>(slice.text.size())).first;
+                        slice.text.push_back(&found->first);
                     }
-                    if (remaining != 0) {
-                        if (observer) observer(scanned.load(), total);
-                        std::ranges::find_if(scans, &std::future<void>::valid)->wait_for(std::chrono::milliseconds(100));
-                    }
-                }
-            } catch (...) {
-                internal_stop.request_stop();
-                throw;
-            }
-        }
+                    keys[row] = found->second;
+                };
+                if (selection) scan_rows(sources, offsets, first, last, selection, scanned, work_stop, visit);
+                else scan_rows(sources, offsets, first, last, nullptr, scanned, work_stop, visit);
+            });
 
         // Merge the slice dictionaries and translate each slice's keys to global text IDs.
         std::unordered_map<std::string_view, std::uint32_t, TextHash, std::equal_to<>> dictionary;
         std::vector<std::string_view> text{std::string_view{}};
         std::vector<std::uint32_t> remap;
-        for (const auto& slice : slices) {
+        for (std::size_t i = 0; i < slices.size(); ++i) {
+            const auto& slice = slices[i];
             remap.assign(slice.text.size(), 0);
             for (std::size_t id = 1; id < slice.text.size(); ++id) {
+                if ((id & 32767) == 0 && stop.stop_requested()) throw std::runtime_error("sort cancelled");
                 const auto [found, inserted] = dictionary.try_emplace(*slice.text[id], static_cast<std::uint32_t>(text.size()));
                 if (inserted) text.push_back(found->first);
                 remap[id] = found->second;
             }
-            for (auto game = slice.first; game < slice.last; ++game) {
+            const auto last = total * (i + 1) / slices.size();
+            for (auto game = total * i / slices.size(); game < last; ++game) {
                 keys[game] = remap[keys[game]];
             }
         }
@@ -848,11 +968,11 @@ std::expected<GameOrder, std::string> sort_games(
 
 std::expected<GameTablePage, std::string> game_table_page(
     std::span<const GameSource> sources, std::uint64_t first, std::uint32_t limit,
-    const GameOrder* order, bool descending, std::stop_token stop)
+    const GameOrder* order, bool descending, std::stop_token stop, const GameSelection* selection)
 {
     try {
         const auto offsets = source_offsets(sources);
-        const auto total = offsets.back();
+        const auto total = selection ? selection->size() : offsets.back();
         if (order && order->rows.size() != total) throw std::runtime_error("game order is stale");
         if (first >= total) return GameTablePage{};
         std::vector<std::unique_ptr<TableReader>> readers(sources.size());
@@ -864,8 +984,10 @@ std::expected<GameTablePage, std::string> game_table_page(
         const auto columns = game_columns();
         for (std::uint64_t i = 0; i < count; ++i) {
             if (stop.stop_requested()) throw std::runtime_error("page cancelled");
-            const auto game = order ? order->ordinal(static_cast<std::size_t>(first + i), descending) : first + i;
-            if (game >= total) throw std::runtime_error("game order is out of range");
+            const auto rowIndex = order ? order->ordinal(static_cast<std::size_t>(first + i), descending) : first + i;
+            if (rowIndex >= total) throw std::runtime_error("game order is out of range");
+            const auto game = selection ? (*selection)[rowIndex] : rowIndex;
+            if (game >= offsets.back()) throw std::runtime_error("game selection is out of range");
             const auto source = static_cast<std::size_t>(std::ranges::upper_bound(offsets, game) - offsets.begin() - 1);
             if (!readers[source]) readers[source] = std::make_unique<TableReader>(sources[source]);
             header.reset(readers[source]->body(game - offsets[source]));
@@ -1055,6 +1177,9 @@ std::expected<std::uint64_t, std::string> export_pgn(const fs::path& database, s
             throw;
         }
         input.finish();
+        if (stop.stop_requested()) {
+            throw std::runtime_error("export cancelled");
+        }
         return count;
     } catch (const std::exception& error) {
         return std::unexpected("export after " + std::to_string(count) + " complete games: " + error.what());
@@ -1064,12 +1189,18 @@ std::expected<std::uint64_t, std::string> export_pgn(const fs::path& database, s
 std::expected<std::uint64_t, std::string> export_databases(
     std::span<const fs::path> sources, const fs::path& destination, std::stop_token stop)
 {
+    auto staging = destination;
     bool created = false;
     try {
         if (sources.empty()) {
             throw std::runtime_error("there are no games to export");
         }
-        auto file = create_file(destination);
+        if (fs::exists(destination)) {
+            throw std::runtime_error("destination already exists");
+        }
+        std::random_device random;
+        staging = destination.parent_path() / (".homebase-export-" + std::to_string(random()) + "-" + std::to_string(random()));
+        auto file = create_file(staging);
         created = true;
         std::uint64_t count = 0;
         for (const auto& source : sources) {
@@ -1080,11 +1211,25 @@ std::expected<std::uint64_t, std::string> export_databases(
             count += *result;
         }
         file.close();
+        if (stop.stop_requested()) {
+            throw std::runtime_error("export cancelled");
+        }
+#ifdef _WIN32
+        if (!MoveFileW(staging.c_str(), destination.c_str())) {
+            const std::error_code error(static_cast<int>(GetLastError()), std::system_category());
+            throw fs::filesystem_error("cannot publish PGN export", staging, destination, error);
+        }
+#else
+        // Link in the same directory to publish atomically without replacing an existing name.
+        fs::create_hard_link(staging, destination);
+        std::error_code ignored;
+        fs::remove(staging, ignored);
+#endif
         return count;
     } catch (const std::exception& error) {
         if (created) {
             std::error_code ignored;
-            fs::remove(destination, ignored);
+            fs::remove(staging, ignored);
         }
         return std::unexpected(error.what());
     }

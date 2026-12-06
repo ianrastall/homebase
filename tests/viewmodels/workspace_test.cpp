@@ -154,4 +154,40 @@ TEST_CASE("Workspace imports a PGN off the GUI thread and reports the result")
     loop.exec();
     REQUIRE(pageError.isEmpty());
     REQUIRE(rows.front().front() == QStringLiteral("Clipbase player"));
+
+    model.filterGameTable(QStringLiteral(" HIGHER "), {}, {});
+    loop.exec();
+    REQUIRE(pageError.isEmpty());
+    REQUIRE(rows.size() == 1);
+    CHECK(rows.front().front() == QStringLiteral("Higher rated"));
+
+    model.importToClipbase(pgnPath, ocdb::WorkspaceViewModel::PgnTextEncoding::utf8);
+    loop.exec();
+    REQUIRE(model.clipbaseGames() == 4);
+    CHECK(title == QStringLiteral("Café.ocdb"));
+    model.loadGameTablePage(0);
+    loop.exec();
+    REQUIRE(pageError.isEmpty());
+    REQUIRE(rows.size() == 1);
+
+    model.filterGameTable(QStringLiteral("Clipbase"), {}, {});
+    model.cancelGameTableWork();
+    loop.exec();
+    REQUIRE_FALSE(pageError.isEmpty());
+    REQUIRE(rows.size() == 0);
+    model.loadGameTablePage(0);
+    loop.exec();
+    REQUIRE(pageError.isEmpty());
+    REQUIRE(rows.size() == 1);
+    CHECK(rows.front().front() == QStringLiteral("Higher rated"));
+
+    model.filterGameTable({}, {}, {});
+    loop.exec();
+    REQUIRE(pageError.isEmpty());
+    CHECK(rows.size() == 2);
+    model.showClipbase();
+    loop.exec();
+    REQUIRE(pageError.isEmpty());
+    CHECK(title == QStringLiteral("Clipbase"));
+    CHECK(rows.size() == 4);
 }

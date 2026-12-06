@@ -21,7 +21,9 @@ Use `--latin1` for ISO-8859-1 PGNs or `--mixed-encoding` for archives that combi
 
 Use **File → Open Database** and select the existing `.ocdb` folder. Use **File → Show Clipbase** to return to the session's imported games.
 
-Click a column header to sort the entire database. Click it again to reverse the order. Elo, ply counts, and round numbers sort numerically, and empty values stay at the bottom. A new sort runs in the background with progress and a **Cancel sort** button. Use the page number to jump within the sorted list.
+In the **Games** pane, enter a player name, an event name, or a four-digit year and select **Apply filters**. A player can match either color. Names match by substring without regard to case, and a game must match every field you fill in. Select **Clear filters** to see all games again.
+
+Click a column header to sort every game in the current results. Click it again to reverse the order. Elo, ply counts, and round numbers sort numerically, and empty values stay at the bottom. Filters and sorts run in the background and can be cancelled. Use the page number to jump within the results.
 
 **Columns** shows or hides fields and remembers your choices. The default columns include players, Elos, result, ply count, ECO, opening, variation, event, site, date, and round. Optional columns include tournament board, Chess960 starting position number, federations, FIDE IDs, teams, time control, and termination. Ply counts come from the PGN tag when present, or from the stored main line. Chess960 positions use the 0–959 numbering when the starting array can be identified.
 
