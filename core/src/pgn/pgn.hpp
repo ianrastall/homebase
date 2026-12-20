@@ -4,6 +4,7 @@
 
 #include "game/game.hpp"
 
+#include <array>
 #include <future>
 #include <optional>
 
@@ -15,6 +16,9 @@ public:
     // start_of_input allows a UTF-8 byte order mark. start_of_line says whether the text follows a line break.
     PgnReader(std::string_view text, PgnEncoding encoding, bool start_of_input = true, bool start_of_line = true);
     [[nodiscard]] std::optional<Game> next();
+    // Reads the next game into an empty game and returns false at the end. After an error the game holds what came before it.
+    [[nodiscard]] bool read(Game& game);
+    [[nodiscard]] std::size_t offset() const noexcept { return cursor_; }
 
 private:
     [[nodiscard]] int peek() const noexcept
@@ -104,6 +108,13 @@ private:
     // Reads the next block while the current one is scanned. Declared last so it finishes first on destruction.
     std::future<std::string> next_block_;
 };
+
+// Converts text to UTF-8. Throws when the encoding is UTF-8 and the text is not.
+[[nodiscard]] std::string decode_text(std::string text, PgnEncoding encoding);
+// Bytes in the UTF-8 sequence that starts the text, or 0 when it is not valid.
+[[nodiscard]] std::size_t utf8_sequence(std::string_view text) noexcept;
+// The code points of Windows-1252 bytes 0x80 to 0x9f.
+[[nodiscard]] const std::array<unsigned, 32>& windows1252_extensions() noexcept;
 
 // Appends one game in normalized PGN form.
 void write_pgn(std::string& output, const Game& game);

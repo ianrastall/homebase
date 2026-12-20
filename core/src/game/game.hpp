@@ -27,6 +27,7 @@ enum class EventKind : std::uint8_t { move = 0, comment = 1, line_comment = 3, n
 struct Event {
     EventKind kind;
     std::uint16_t value = 0;
+    std::uint32_t end = 0; // Where the token ends in the text that PgnReader reads. It fills padding.
     std::string text;
 };
 
@@ -35,6 +36,7 @@ struct Game {
     std::vector<Event> events;
     Result result = Result::unfinished;
     std::uint32_t result_index = 0;
+    std::uint32_t result_end = 0;
 };
 
 inline constexpr std::uint32_t max_game_bytes = 64 * 1024 * 1024;

@@ -90,6 +90,18 @@ Add PGN files or `.ocdb` databases, set the options, and select **Write Output**
 
 pgn-extract leaves out games it cannot read, for example when a move is illegal. The result shows how many games were left out, and `<name>-report.txt` lists the problems with their line numbers. When you split, both extra files are in the output folder. Cancelling, a failure, or a full disk leaves no output.
 
+## PGN Source
+
+Open **Window → PGN Source** or press **Ctrl+7** to edit a PGN file without importing it. Files of many gigabytes open in seconds, and you can also pass a `.pgn` file to `OpenChessDb.exe`. While a file is open, other programs can read it but not change it.
+
+- **Games** lists the file. Type in **Find games** to show games that contain every word in a tag, and select a column heading to sort. A `*` marks games with unsaved changes.
+- **Source** holds the selected game as text. The board follows the caret. Playing a move on the board adds it to the text, as a variation where the game already has another move. Comments, move symbols and tags also edit the text, and **Undo** covers all of them until you open another game.
+- If the text cannot be read as a game, the problem is underlined and the board is marked out of date from there on. **F8** goes to the problem.
+- **Tag Values** lists every player, event, site, date, round or ECO code with its number of games. Select one, enter a new value and choose **Change Games** to correct it in the whole file. **Edit → Undo Tag Change** reverses this.
+- **Tools → Check File** reads every game as the importer does and lists those with problems.
+
+Nothing changes on disk until you save. **Save** writes a complete new file beside the original and then replaces it, so it needs free space for a second copy, and the original stays intact if you cancel or something fails. Text that you did not change keeps its exact bytes. To use Stockfish or Ordo on the games, choose **Tools → Import into Clipbase**. **Open in PGN Tools** adds the file to the pgn-extract window. Both read the saved file.
+
 ## Crosstables
 
 Select an event in the **Tournaments** tab and choose **Show Tournament Crosstable**. You can also filter the Games tab and open the **Crosstable** tab, which always uses the games that the Games tab lists, up to 2,000 players.

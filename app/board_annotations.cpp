@@ -22,10 +22,20 @@ using ocdb::GamePreviewViewModel;
 
 void editComment(QWidget* parent, GamePreviewViewModel& model, int index, const ocdb::BoardAnnotation& item)
 {
+    ocdb::ui::editCommentText(parent, index < 0 ? QObject::tr("Add Comment") : QObject::tr("Edit Comment"), item.text, [&](const QString& text) {
+        return model.setComment(index, text) ? QString{} : item.lineComment ? QObject::tr("Enter the comment on one line.")
+            : QObject::tr("A PGN comment cannot contain a closing brace (}).");
+    });
+}
+
+}
+
+void ocdb::ui::editCommentText(QWidget* parent, const QString& title, const QString& text, const std::function<QString(const QString&)>& apply)
+{
     QDialog dialog(parent);
-    dialog.setWindowTitle(index < 0 ? QObject::tr("Add Comment") : QObject::tr("Edit Comment"));
+    dialog.setWindowTitle(title);
     auto* layout = new QVBoxLayout(&dialog);
-    auto* editor = new QPlainTextEdit(item.text, &dialog);
+    auto* editor = new QPlainTextEdit(text, &dialog);
     editor->setObjectName(QStringLiteral("boardCommentText"));
     auto* label = new QLabel(QObject::tr("Comment"), &dialog);
     label->setBuddy(editor);
@@ -39,19 +49,22 @@ void editComment(QWidget* parent, GamePreviewViewModel& model, int index, const 
     layout->addWidget(error);
     layout->addWidget(buttons);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
-        if (model.setComment(index, editor->toPlainText())) dialog.accept();
-        else {
-            error->setText(item.lineComment ? QObject::tr("Enter the comment on one line.")
-                : QObject::tr("A PGN comment cannot contain a closing brace (})."));
-            error->show();
-            editor->setFocus();
+        const auto problem = apply(editor->toPlainText());
+        if (problem.isEmpty()) {
+            dialog.accept();
+            return;
         }
+        error->setText(problem);
+        error->show();
+        editor->setFocus();
     });
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     dialog.resize(480, 240);
     editor->setFocus();
     dialog.exec();
 }
+
+namespace {
 
 void editNag(QWidget* parent, GamePreviewViewModel& model, int index, int current)
 {

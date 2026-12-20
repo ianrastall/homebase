@@ -4,7 +4,7 @@ titania_add_app(app
     ICON resources/homebase.ico
     SOURCES main.cpp workspace.cpp windows.cpp book_pane.cpp catalog_pane.cpp game_preview_pane.cpp chessboard_widget.cpp
         opening_tree_pane.cpp board_annotations.cpp board_analysis_pane.cpp board_explorer.cpp board_syzygy_pane.cpp tournament_panes.cpp pgn_extract_pane.cpp ratings_pane.cpp
-        crosstable_pane.cpp board_notation.cpp
+        crosstable_pane.cpp board_notation.cpp pgn_source_pane.cpp
 )
 target_link_libraries(app PRIVATE viewmodels services titania::ui_docking Qt6::Svg)
 qt_add_resources(app merida PREFIX "/merida" BASE resources/merida FILES

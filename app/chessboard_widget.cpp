@@ -34,22 +34,30 @@ Geometry boardGeometry(int width, int height, int leadingSpace)
 }
 
 ocdb::ui::ChessboardWidget::ChessboardWidget(GamePreviewViewModel& model, QWidget* parent)
-    : QWidget(parent), model_(model)
+    : ChessboardWidget({[&model] { return model.position(); },
+        [&model](int from, int to, char promotion) { return model.playMove(from, to, promotion); }}, parent)
+{
+    connect(&model, &GamePreviewViewModel::gameChanged, this, &ChessboardWidget::refresh);
+    connect(&model, &GamePreviewViewModel::positionChanged, this, &ChessboardWidget::refresh);
+}
+
+ocdb::ui::ChessboardWidget::ChessboardWidget(Source source, QWidget* parent)
+    : QWidget(parent), source_(std::move(source))
 {
     QSizePolicy sizing(QSizePolicy::Expanding, QSizePolicy::Expanding);
     sizing.setHeightForWidth(true);
     setSizePolicy(sizing);
     setMinimumSize(160, 160);
     setAccessibleName(tr("Chess board"));
-    const auto refresh = [this] {
-        cancelDrag();
-        const auto* position = model_.position();
-        setAccessibleDescription(position ? position->whiteToMove ? tr("White to move") : tr("Black to move") : QString{});
-        layoutEvaluation();
-        update();
-    };
-    connect(&model_, &GamePreviewViewModel::gameChanged, this, refresh);
-    connect(&model_, &GamePreviewViewModel::positionChanged, this, refresh);
+}
+
+void ocdb::ui::ChessboardWidget::refresh()
+{
+    cancelDrag();
+    const auto* position = source_.position();
+    setAccessibleDescription(position ? position->whiteToMove ? tr("White to move") : tr("Black to move") : QString{});
+    layoutEvaluation();
+    update();
 }
 
 QSize ocdb::ui::ChessboardWidget::sizeHint() const { return {320 + evaluationSpace_, 320}; }
@@ -75,7 +83,7 @@ void ocdb::ui::ChessboardWidget::layoutEvaluation()
     if (!evaluation_) return;
     const auto frame = boardGeometry(width(), height(), evaluationSpace_).frame;
     evaluation_->setGeometry(frame.left() - evaluationSpace_, frame.top(), evaluation_->width(), frame.height());
-    evaluation_->setVisible(model_.position() != nullptr);
+    evaluation_->setVisible(source_.position() != nullptr);
 }
 
 void ocdb::ui::ChessboardWidget::cachePieces(int tile)
@@ -101,7 +109,7 @@ void ocdb::ui::ChessboardWidget::cachePieces(int tile)
 
 void ocdb::ui::ChessboardWidget::paintEvent(QPaintEvent*)
 {
-    const auto* position = model_.position();
+    const auto* position = source_.position();
     if (!position) return;
     const auto [frame, grid, tile, rim] = boardGeometry(width(), height(), evaluationSpace_);
     if (tile == 0) return;
@@ -164,7 +172,7 @@ int ocdb::ui::ChessboardWidget::squareAt(QPoint point) const
 
 void ocdb::ui::ChessboardWidget::mousePressEvent(QMouseEvent* event)
 {
-    const auto* position = model_.position();
+    const auto* position = source_.position();
     const int square = squareAt(event->position().toPoint());
     if (event->button() != Qt::LeftButton || !position || square < 0) return;
     const auto piece = pieces.find(position->pieces.at(square));
@@ -189,7 +197,7 @@ void ocdb::ui::ChessboardWidget::mouseReleaseEvent(QMouseEvent* event)
     const int to = squareAt(event->position().toPoint());
     cancelDrag();
     if (to < 0 || to == from) return;
-    if (model_.playMove(from, to) != GamePreviewViewModel::MoveResult::promotionRequired) return;
+    if (source_.play(from, to, '\0') != GamePreviewViewModel::MoveResult::promotionRequired) return;
 
     QMenu promote(this);
     const auto choice = [&promote](const QString& piece, char code) {
@@ -200,7 +208,7 @@ void ocdb::ui::ChessboardWidget::mouseReleaseEvent(QMouseEvent* event)
     choice(tr("Bishop"), 'b');
     choice(tr("Knight"), 'n');
     if (auto* selected = promote.exec(event->globalPosition().toPoint())) {
-        model_.playMove(from, to, static_cast<char>(selected->data().toInt()));
+        source_.play(from, to, static_cast<char>(selected->data().toInt()));
     }
 }
 

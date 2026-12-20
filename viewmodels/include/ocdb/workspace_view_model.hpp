@@ -34,7 +34,7 @@ class WorkspaceViewModel final : public QObject {
     Q_PROPERTY(bool importing READ importing NOTIFY importingChanged)
 
 public:
-    enum class Window { Databases, Database, Board, EngineTournaments, OpeningBooks, PgnTools };
+    enum class Window { Databases, Database, Board, EngineTournaments, OpeningBooks, PgnTools, PgnSource };
     Q_ENUM(Window)
     enum class PgnTextEncoding { utf8, latin1, mixed_utf8_windows1252 };
     Q_ENUM(PgnTextEncoding)
@@ -62,6 +62,8 @@ public:
 
 public slots:
     void openWindow(Window window);
+    void openPgnSource(const QString& file);
+    void openInPgnTools(const QStringList& files);
     void importPgn(const QString& source, const QString& destination, PgnTextEncoding encoding);
     void importToClipbase(const QString& source, PgnTextEncoding encoding);
     void cancelImport();
@@ -86,6 +88,8 @@ public slots:
 
 signals:
     void windowRequested(Window window);
+    void pgnSourceRequested(const QString& file);
+    void pgnToolsRequested(const QStringList& files);
     void importingChanged(bool importing);
     void importFinished(bool ok, const QString& message);
     void jobStarted(const QString& message);

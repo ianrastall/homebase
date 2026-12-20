@@ -1,9 +1,11 @@
 #include "workspace.hpp"
 
+#include "pgn_source_pane.hpp"
 #include "windows.hpp"
 
 #include <ocdb/game_preview_view_model.hpp>
 #include <ocdb/board_analysis_view_model.hpp>
+#include <ocdb/pgn_source_view_model.hpp>
 #include <ocdb/tool_locations.hpp>
 
 #include <titania/application.hpp>
@@ -26,11 +28,13 @@
 #include <QMainWindow>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSettings>
 #include <QStatusBar>
 #include <QTextBrowser>
 #include <QTabWidget>
+#include <QTemporaryDir>
 #include <QTableView>
 #include <QUrl>
 
@@ -50,7 +54,8 @@ constexpr std::array windowInfo{
     WindowInfo{Window::Board, "board", QT_TRANSLATE_NOOP("Workspace", "Board")},
     WindowInfo{Window::EngineTournaments, "engineTournaments", QT_TRANSLATE_NOOP("Workspace", "Engine Tournaments")},
     WindowInfo{Window::OpeningBooks, "openingBooks", QT_TRANSLATE_NOOP("Workspace", "Opening Books")},
-    WindowInfo{Window::PgnTools, "pgnTools", QT_TRANSLATE_NOOP("Workspace", "PGN Tools")}
+    WindowInfo{Window::PgnTools, "pgnTools", QT_TRANSLATE_NOOP("Workspace", "PGN Tools")},
+    WindowInfo{Window::PgnSource, "pgnSource", QT_TRANSLATE_NOOP("Workspace", "PGN Source")}
 };
 
 constexpr std::size_t index(Window kind)
@@ -86,10 +91,18 @@ void ocdb::ui::Workspace::addFileCommands(QMenu& file)
     file.addSeparator();
     auto* exit = file.addAction(tr("E&xit"));
     connect(exit, &QAction::triggered, this, [this] {
-        if (!confirmDiscardBoardEdits()) return;
+        auto* source = sourceModel();
+        if (!confirmDiscardBoardEdits() || (source && !confirmDiscardSourceEdits(*source, *windows_.at(index(Window::PgnSource))))) return;
         if (viewModel_.boardGame().modified()) viewModel_.boardGame().clear();
+        if (source) source->closeFile();
         QApplication::closeAllWindows();
     });
+}
+
+ocdb::PgnSourceViewModel* ocdb::ui::Workspace::sourceModel() const
+{
+    const auto& window = windows_.at(index(Window::PgnSource));
+    return window ? window->findChild<PgnSourceViewModel*>() : nullptr;
 }
 
 bool ocdb::ui::Workspace::confirmDiscardBoardEdits()
@@ -119,6 +132,14 @@ bool ocdb::ui::Workspace::eventFilter(QObject* target, QEvent* event)
         }
         if (viewModel_.boardGame().modified()) viewModel_.boardGame().clear();
         if (auto* analysis = target->findChild<BoardAnalysisViewModel*>()) analysis->cancel();
+    }
+    if (event->type() == QEvent::Close && target == windows_.at(index(Window::PgnSource)).get()) {
+        auto* source = sourceModel();
+        if (!confirmDiscardSourceEdits(*source, *windows_.at(index(Window::PgnSource)))) {
+            event->ignore();
+            return true;
+        }
+        source->closeFile(); // Other programs can write to it again.
     }
     return QObject::eventFilter(target, event);
 }
@@ -171,7 +192,7 @@ std::unique_ptr<QMainWindow> ocdb::ui::Workspace::createWindow(Window kind)
             [parent = window.get()](const QString& name) { parent->setWindowTitle(tr("%1 — Homebase").arg(name)); });
     }
     buildWindow(*window, kind, viewModel_);
-    if (kind == Window::Board) window->installEventFilter(this);
+    if (kind == Window::Board || kind == Window::PgnSource) window->installEventFilter(this);
     if (auto* view = window->findChild<QMenu*>(QStringLiteral("dockViews"))) {
         view->addSeparator();
         auto* fullScreen = view->addAction(tr("Full Screen"));
@@ -202,6 +223,7 @@ std::unique_ptr<QMainWindow> ocdb::ui::Workspace::createWindow(Window kind)
         tools->addAction(window->findChild<QAction*>(QStringLiteral("normalizeWithCustomList")));
         tools->addAction(window->findChild<QAction*>(QStringLiteral("exportPlayerNames")));
     }
+    if (kind == Window::PgnSource) window->menuBar()->addMenu(window->findChild<QMenu*>(QStringLiteral("sourceToolCommands")));
 
     auto* helpMenu = window->menuBar()->addMenu(tr("&Help"));
     const auto toolsDirectory = services::bundledToolsDirectory();
@@ -409,6 +431,36 @@ bool ocdb::ui::Workspace::smokeTest()
         if (info.kind == Window::PgnTools && (!opened->findChild<QAction*>(QStringLiteral("runPgnExtract")) ||
             !opened->findChild<QWidget*>(QStringLiteral("pgnExtractSources")) || !opened->findChild<QWidget*>(QStringLiteral("extractSplit")))) {
             return false;
+        }
+        if (info.kind == Window::PgnSource) {
+            auto* source = opened->findChild<PgnSourceViewModel*>();
+            auto* editor = opened->findChild<QPlainTextEdit*>(QStringLiteral("sourceEditor"));
+            auto* games = opened->findChild<QTableView*>(QStringLiteral("sourceGames"));
+            // A pane behind another tab is not a child of the window.
+            auto* manager = qobject_cast<ads::CDockManager*>(opened->centralWidget());
+            auto* values = manager ? manager->findDockWidget(QStringLiteral("sourceValues")) : nullptr;
+            auto* problems = manager ? manager->findDockWidget(QStringLiteral("sourceProblems")) : nullptr;
+            QTemporaryDir area;
+            QFile file(area.filePath(QStringLiteral("smoke.pgn")));
+            if (!source || !editor || !games || !opened->findChild<QWidget*>(QStringLiteral("sourceBoard")) ||
+                !opened->findChild<QTableView*>(QStringLiteral("sourceTags")) || !values || !values->findChild<QTableView*>(QStringLiteral("sourceValues")) ||
+                !problems || !problems->findChild<QTableView*>(QStringLiteral("sourceProblems")) || !file.open(QIODevice::WriteOnly)) {
+                qWarning() << "PGN Source is missing a required dock pane or control.";
+                return false;
+            }
+            file.write("[White \"A\"]\n\n1. e4 *\n\n[White \"B\"]\n\n1. d4 *\n");
+            file.close();
+            viewModel_.openPgnSource(file.fileName());
+            QEventLoop loop;
+            QTimer poll;
+            const auto ready = [&] { return !source->busy() && games->model()->rowCount() == 2 && source->position(); };
+            connect(&poll, &QTimer::timeout, &loop, [&] { if (ready()) loop.quit(); });
+            poll.start(10);
+            QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+            loop.exec();
+            if (!ready() || !editor->toPlainText().contains(QStringLiteral("1. e4 *"))) return false;
+            source->closeFile();
+            if (source->isOpen() || games->model()->rowCount() != 0) return false;
         }
         auto* viewMenu = opened->findChild<QMenu*>(QStringLiteral("dockViews"));
         if (!viewMenu || viewMenu->actions().isEmpty()) {

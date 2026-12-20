@@ -8,6 +8,8 @@
 #include "crosstable_builder.hpp"
 #include "rating_builder.hpp"
 #include "game_record.hpp"
+#include "ordered_jobs.hpp"
+#include "text_order.hpp"
 #include "game/board_position.hpp"
 #include "game/game_columns.hpp"
 #include "player_names.hpp"
@@ -66,47 +68,6 @@ void append_integer(std::string& bytes, Integer value)
     }
     bytes.append(encoded.data(), encoded.size());
 }
-
-unsigned worker_count() noexcept
-{
-    return std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
-}
-
-// Runs batch jobs on worker threads and consumes their results in submission order.
-// Request a stop before destroying it while jobs are pending: the destructor waits for them.
-template<typename Result>
-class OrderedJobs {
-public:
-    explicit OrderedJobs(std::function<void(Result&&)> consume) : consume_(std::move(consume)) {}
-
-    template<typename Job>
-    void submit(Job&& job)
-    {
-        pending_.push_back(std::async(std::launch::async, std::forward<Job>(job)));
-        if (pending_.size() >= limit_) {
-            consume_oldest();
-        }
-    }
-
-    void finish()
-    {
-        while (!pending_.empty()) {
-            consume_oldest();
-        }
-    }
-
-private:
-    void consume_oldest()
-    {
-        auto result = pending_.front().get();
-        pending_.pop_front();
-        consume_(std::move(result));
-    }
-
-    std::function<void(Result&&)> consume_;
-    std::deque<std::future<Result>> pending_;
-    std::size_t limit_ = worker_count();
-};
 
 void append_string(std::string& bytes, std::string_view value)
 {
@@ -232,7 +193,7 @@ Game decode(std::string_view body, bool headers_only = false)
             throw std::runtime_error("binary game exceeds the event limit");
         }
         const auto event = read_game_event(bytes);
-        game.events.push_back({event.kind, event.value, std::string(event.text)});
+        game.events.push_back({event.kind, event.value, 0, std::string(event.text)});
     }
     if (game.result_index > game.events.size()) {
         throw std::runtime_error("invalid binary result position");
@@ -824,68 +785,6 @@ std::vector<std::uint64_t> source_offsets(std::span<const GameSource> sources)
     return offsets;
 }
 
-bool digit(char c) { return c >= '0' && c <= '9'; }
-
-unsigned folded(char c)
-{
-    return static_cast<unsigned char>(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c);
-}
-
-std::string_view digit_run(std::string_view& text)
-{
-    const auto end = std::ranges::find_if_not(text, digit);
-    const auto length = static_cast<std::size_t>(end - text.begin());
-    const auto number = text.substr(0, length);
-    text.remove_prefix(length);
-    const auto first = number.find_first_not_of('0');
-    return first == std::string_view::npos ? std::string_view{} : number.substr(first);
-}
-
-bool natural_less(std::string_view left, std::string_view right)
-{
-    while (!left.empty() && !right.empty()) {
-        if (digit(left.front()) && digit(right.front())) {
-            const auto a = digit_run(left);
-            const auto b = digit_run(right);
-            if (a.size() != b.size()) return a.size() < b.size();
-            if (a != b) return a < b;
-        } else {
-            const auto a = folded(left.front());
-            const auto b = folded(right.front());
-            if (a != b) return a < b;
-            left.remove_prefix(1);
-            right.remove_prefix(1);
-        }
-    }
-    return left.empty() && !right.empty();
-}
-
-#ifdef _WIN32
-std::vector<std::string> windows_sort_keys(std::span<const std::string_view> values, std::stop_token stop)
-{
-    std::vector<std::string> keys(values.size());
-    std::wstring wide;
-    std::wstring key;
-    constexpr DWORD flags = LCMAP_SORTKEY | NORM_IGNORECASE | SORT_DIGITSASNUMBERS;
-    for (std::size_t i = 1; i < values.size(); ++i) {
-        if ((i & 32767) == 0 && stop.stop_requested()) throw std::runtime_error("sort cancelled");
-        const auto value = values[i];
-        wide.resize(value.size());
-        const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()),
-            wide.data(), static_cast<int>(wide.size()));
-        if (!length) return {};
-        const int bytes = LCMapStringEx(LOCALE_NAME_INVARIANT, flags, wide.data(), length, nullptr, 0, nullptr, nullptr, 0);
-        if (!bytes) return {};
-        key.resize((static_cast<std::size_t>(bytes) + sizeof(wchar_t) - 1) / sizeof(wchar_t));
-        if (!LCMapStringEx(LOCALE_NAME_INVARIANT, flags, wide.data(), length, key.data(), bytes, nullptr, nullptr, 0)) {
-            return {};
-        }
-        keys[i].assign(reinterpret_cast<const char*>(key.data()), static_cast<std::size_t>(bytes));
-    }
-    return keys;
-}
-#endif
-
 struct TextHash {
     using is_transparent = void;
     std::size_t operator()(std::string_view value) const noexcept { return std::hash<std::string_view>{}(value); }
@@ -974,52 +873,6 @@ void scan_rows(std::span<const GameSource> sources, std::span<const std::uint64_
     }
     scanned += last - reported;
 }
-
-class TextFilter {
-public:
-    explicit TextFilter(std::string_view needle) : needle_(needle)
-    {
-#ifdef _WIN32
-        const auto non_ascii = [](char c) { return static_cast<unsigned char>(c) >= 128; };
-        unicode_ = std::ranges::any_of(needle, non_ascii);
-        to_wide(needle, wide_needle_);
-#endif
-    }
-
-    bool matches(std::string_view text)
-    {
-        if (needle_.empty()) return true;
-        if (std::search(text.begin(), text.end(), needle_.begin(), needle_.end(),
-            [](char a, char b) { return folded(a) == folded(b); }) != text.end()) return true;
-#ifdef _WIN32
-        const auto non_ascii = [](char c) { return static_cast<unsigned char>(c) >= 128; };
-        if (!wide_needle_.empty() && (unicode_ || std::ranges::any_of(text, non_ascii)) && to_wide(text, wide_text_)) {
-            return FindNLSStringEx(LOCALE_NAME_INVARIANT, FIND_FROMSTART | NORM_IGNORECASE, wide_text_.data(),
-                static_cast<int>(wide_text_.size()), wide_needle_.data(), static_cast<int>(wide_needle_.size()),
-                nullptr, nullptr, nullptr, 0) >= 0;
-        }
-#endif
-        return false;
-    }
-
-private:
-    std::string_view needle_;
-#ifdef _WIN32
-    static bool to_wide(std::string_view text, std::wstring& wide)
-    {
-        if (text.empty() || text.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) return false;
-        wide.resize(text.size());
-        const auto length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()),
-            wide.data(), static_cast<int>(wide.size()));
-        wide.resize(static_cast<std::size_t>(length));
-        return length != 0;
-    }
-
-    bool unicode_ = false;
-    std::wstring wide_needle_;
-    std::wstring wide_text_;
-#endif
-};
 
 bool matches_year(std::string_view date, std::string_view year)
 {

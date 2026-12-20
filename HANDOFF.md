@@ -283,4 +283,29 @@ The notation was measured on a generated game with 49,200 moves in 400 variation
 
 Debug and Release passed all six checks, including the Ordo and pgn-extract integration tests, and headless Release passed all three. `HomebaseSetup.exe` in the project root upgraded `D:\Homebase` from 0.15.0 to 0.16.0. The installed app passed its native smoke check with the Qt SDK off `PATH` and launched from Start. The new views were checked in offscreen renders and by tests, not by hand in the installed app.
 
-Phase 7 is complete. The PGN source workspace described in `docs/architecture.md` has no phase yet.
+Phase 7 is complete.
+
+## 0.17.0 PGN Source
+
+The PGN Source window edits PGN files in place. The decisions behind it and what is not built yet are in `docs/architecture.md` under "PGN source editing". The CLI has two new commands: `check-pgn` and `change-pgn-tag`.
+
+Release timings on the 16-thread workstation, in the window, with the files in the system cache:
+
+| Step | TWIC collection, 3,212,392,115 bytes, 3,634,715 games | Super Cuba, 231,502,877 bytes, 228,707 games |
+| --- | --- | --- |
+| First game open | 0.14 s | 0.13 s |
+| All games indexed | 1.4 s | 0.2 s |
+| Filter by two words | 41 ms | 7 ms |
+| Sort by White / by date | 176 ms / 63 ms | 27 ms / 13 ms |
+| List the players, limited to "carlsen" | 145 ms | 40 ms |
+| Change a player's name | 20 ms (6,719 games) | |
+| Check every game | 7.6 s (96 games with problems) | 0.5 s (none) |
+| Memory | 211 MB | 36 MB |
+
+- The longest gap between GUI events was 111 ms, while the TWIC collection opened, and 19 ms or less in the later steps.
+- A move played on the board took 4 ms on average and 7 ms at most. A typed character took 2 to 4 ms. In a generated game of 1 MB the longest pause after typing was 57 ms, and opening it took 1.4 s on a worker.
+- Saving the changed TWIC collection to the D: hard disk took 53 s. That disk writes about 72 MB/s. The result was identical to the same replacement made with `sed`. Saving Super Cuba to the SSD without changes took 0.5 s and gave an identical file.
+- 66,000 random moves, comments, symbols and deletions in 6,000 games from two files all read back correctly, and undoing them restored the original bytes.
+- The importer now shares its tokenizer with the editor. In 30 alternating imports of Super Cuba the median was 849 ms, against 833 ms for 0.16.0. Single runs vary by about 10 percent.
+
+Debug and Release passed all six checks, including the Ordo and pgn-extract integration tests, and headless Release passed all three. `HomebaseSetup.exe` in the project root upgraded `D:\Homebase` from 0.16.0 to 0.17.0. The installed app passed its native smoke check with the Qt SDK off `PATH` and launched from Start. The window was checked in offscreen renders and by tests, not by hand in the installed app. Files over 10 GB were not tested; the largest was 3.2 GB.

@@ -9,6 +9,7 @@
 #include "board_syzygy_pane.hpp"
 #include "chessboard_widget.hpp"
 #include "pgn_extract_pane.hpp"
+#include "pgn_source_pane.hpp"
 #include "ratings_pane.hpp"
 #include "tournament_panes.hpp"
 #include "catalog_pane.hpp"
@@ -20,6 +21,7 @@
 #include <ocdb/board_syzygy_view_model.hpp>
 #include <ocdb/crosstable_view_model.hpp>
 #include <ocdb/pgn_extract_view_model.hpp>
+#include <ocdb/pgn_source_view_model.hpp>
 #include <ocdb/tournament_view_model.hpp>
 #include <ocdb/game_table_model.hpp>
 
@@ -738,6 +740,50 @@ void buildBoard(ads::CDockManager& manager, QMainWindow& window, ocdb::Workspace
     });
 }
 
+void buildPgnSource(ads::CDockManager& manager, QMainWindow& window, ocdb::WorkspaceViewModel& workspace)
+{
+    auto* model = new ocdb::PgnSourceViewModel(&window);
+    const auto menu = [&window](const QString& title, const char* id) {
+        auto* commands = new QMenu(title, &window);
+        commands->setObjectName(QString::fromLatin1(id));
+        return commands;
+    };
+    const auto panes = ocdb::ui::makePgnSourcePanes(*model, workspace, window, {*window.menuBar()->actions().front()->menu(),
+        *window.menuBar()->addMenu(QObject::tr("&Edit")), *menu(QObject::tr("&Game"), "sourceGameCommands"),
+        *menu(QObject::tr("&Annotations"), "sourceAnnotationCommands"), *menu(QObject::tr("&Tools"), "sourceToolCommands")});
+    manager.setCentralWidget(dock(manager, "sourceText", QObject::tr("Source"), panes.source));
+    auto* games = manager.addDockWidget(ads::LeftDockWidgetArea, dock(manager, "sourceGames", QObject::tr("Games"), panes.games));
+    auto* board = manager.addDockWidget(ads::RightDockWidgetArea, dock(manager, "sourceBoard", QObject::tr("Board"), panes.board));
+    auto* valuesDock = dock(manager, "sourceValues", QObject::tr("Tag Values"), panes.values);
+    auto* lower = manager.addDockWidget(ads::BottomDockWidgetArea, valuesDock, games);
+    manager.addDockWidget(ads::CenterDockWidgetArea, dock(manager, "sourceProblems", QObject::tr("Problems"), panes.problems), lower);
+    lower->setCurrentDockWidget(valuesDock);
+    QObject::connect(model, &ocdb::PgnSourceViewModel::changed, &manager, [&manager, model, checking = false]() mutable {
+        // Show the report when a check ends.
+        const bool active = model->job() == ocdb::PgnSourceViewModel::Job::checking;
+        if (checking && !active && model->problems()->rowCount() > 0) {
+            auto* panel = manager.findDockWidget(QStringLiteral("sourceProblems"));
+            panel->toggleView(true);
+            panel->raise();
+        }
+        checking = active;
+    });
+    QObject::connect(valuesDock, &ads::CDockWidget::visibilityChanged, model, &ocdb::PgnSourceViewModel::setValuesActive);
+    manager.addDockWidget(ads::BottomDockWidgetArea, dock(manager, "sourceTags", QObject::tr("Tags"), panes.tags), board);
+    QTimer::singleShot(0, &manager, [&manager, games, board] {
+        const int width = manager.width();
+        const int left = std::clamp(width * 30 / 100, 280, 640);
+        const int right = std::clamp(width * 28 / 100, 270, 560);
+        sizeThreePaneLayout(manager, games, {left, std::max(260, width - left - right), right});
+        for (auto* side : {games, board}) {
+            const auto vertical = manager.splitterSizes(side);
+            if (vertical.size() != 2) continue;
+            const int height = vertical[0] + vertical[1];
+            manager.setSplitterSizes(side, {height * 60 / 100, height * 40 / 100});
+        }
+    });
+}
+
 void buildEngineTournaments(ads::CDockManager& manager, QMainWindow& window, ocdb::WorkspaceViewModel& workspace)
 {
     auto* model = new ocdb::TournamentViewModel(workspace, &window);
@@ -793,11 +839,15 @@ void ocdb::ui::buildWindow(QMainWindow& window, WorkspaceViewModel::Window kind,
         auto* model = new PgnExtractViewModel(&window);
         auto* commands = new QMenu(QObject::tr("&PGN"), &window);
         commands->setObjectName(QStringLiteral("pgnExtractCommands"));
+        QObject::connect(&viewModel, &WorkspaceViewModel::pgnToolsRequested, model, &PgnExtractViewModel::addSources);
         const auto panes = makePgnExtractPanes(*model, viewModel, *commands);
         manager->setCentralWidget(dock(*manager, "pgnFiles", QObject::tr("Files"), panes.files));
         manager->addDockWidget(ads::RightDockWidgetArea, dock(*manager, "pgnOptions", QObject::tr("Options"), panes.options));
         break;
     }
+    case Window::PgnSource:
+        buildPgnSource(*manager, window, viewModel);
+        break;
     }
     titania::styleDockManager(*manager);
 
@@ -859,5 +909,8 @@ void ocdb::ui::buildWindow(QMainWindow& window, WorkspaceViewModel::Window kind,
         window.menuBar()->addMenu(window.findChild<QMenu*>(QStringLiteral("tournamentCommands")));
     } else if (kind == Window::PgnTools) {
         window.menuBar()->addMenu(window.findChild<QMenu*>(QStringLiteral("pgnExtractCommands")));
+    } else if (kind == Window::PgnSource) {
+        window.menuBar()->addMenu(window.findChild<QMenu*>(QStringLiteral("sourceGameCommands")));
+        window.menuBar()->addMenu(window.findChild<QMenu*>(QStringLiteral("sourceAnnotationCommands")));
     }
 }

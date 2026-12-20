@@ -12,6 +12,8 @@ namespace titania {
 class SettingsWindow;
 }
 
+namespace ocdb { class PgnSourceViewModel; }
+
 namespace ocdb::ui {
 
 class Workspace final : public QObject {
@@ -33,9 +35,11 @@ private:
     void addFileCommands(QMenu& file);
     void showSettings();
     bool confirmDiscardBoardEdits();
+    // The PGN Source window's model, or null before it opens.
+    PgnSourceViewModel* sourceModel() const;
 
     WorkspaceViewModel& viewModel_;
-    std::array<std::unique_ptr<QMainWindow>, 6> windows_;
+    std::array<std::unique_ptr<QMainWindow>, 7> windows_;
     std::unique_ptr<titania::SettingsWindow> settings_;
 };
 

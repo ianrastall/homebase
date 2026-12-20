@@ -1,21 +1,30 @@
 #pragma once
 
+#include <ocdb/game_preview_view_model.hpp>
+
 #include <QPixmap>
 #include <QWidget>
 
 #include <array>
-
-namespace ocdb { class GamePreviewViewModel; }
+#include <functional>
 
 namespace ocdb::ui {
 
 class ChessboardWidget final : public QWidget {
 public:
+    struct Source {
+        std::function<const PreviewBoardPosition*()> position;
+        std::function<GamePreviewViewModel::MoveResult(int from, int to, char promotion)> play;
+    };
+
+    // Call refresh() when the position changes.
+    ChessboardWidget(Source source, QWidget* parent);
     ChessboardWidget(GamePreviewViewModel& model, QWidget* parent);
 
     QSize sizeHint() const override;
     int heightForWidth(int width) const override;
     void setEvaluationWidget(QWidget* widget);
+    void refresh();
 
 protected:
     void paintEvent(QPaintEvent*) override;
@@ -30,7 +39,7 @@ private:
     void layoutEvaluation();
     int squareAt(QPoint point) const;
 
-    GamePreviewViewModel& model_;
+    Source source_;
     QWidget* evaluation_ = nullptr;
     int evaluationSpace_ = 0;
     std::array<QPixmap, 12> pieces_;

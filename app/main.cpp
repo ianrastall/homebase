@@ -32,8 +32,8 @@ int main(int argc, char* argv[])
     QCommandLineOption smokeTest(QStringLiteral("smoke-test"));
     smokeTest.setFlags(QCommandLineOption::HiddenFromHelp);
     arguments.addOption(smokeTest);
-    arguments.addPositionalArgument(QStringLiteral("database"), QStringLiteral("Homebase database folder to open."),
-        QStringLiteral("[database.ocdb]"));
+    arguments.addPositionalArgument(QStringLiteral("database"), QStringLiteral("Homebase database folder or PGN file to open."),
+        QStringLiteral("[database.ocdb|games.pgn]"));
     arguments.process(app);
     const auto files = arguments.positionalArguments();
     if (files.size() > 1) arguments.showHelp(2);
@@ -41,13 +41,18 @@ int main(int argc, char* argv[])
     ocdb::ui::Workspace workspace(viewModel);
     using Window = ocdb::WorkspaceViewModel::Window;
     viewModel.openWindow(Window::Databases);
-    if (!files.isEmpty()) viewModel.openGameDatabase(QFileInfo(files.front()).absoluteFilePath());
+    if (!files.isEmpty()) {
+        const QFileInfo file(files.front());
+        if (file.suffix().compare(QStringLiteral("pgn"), Qt::CaseInsensitive) == 0) viewModel.openPgnSource(file.absoluteFilePath());
+        else viewModel.openGameDatabase(file.absoluteFilePath());
+    }
     if (arguments.isSet(allWindows)) {
         viewModel.openWindow(Window::Database);
         viewModel.openWindow(Window::Board);
         viewModel.openWindow(Window::EngineTournaments);
         viewModel.openWindow(Window::OpeningBooks);
         viewModel.openWindow(Window::PgnTools);
+        viewModel.openWindow(Window::PgnSource);
     }
     if (arguments.isSet(smokeTest)) {
         QTimer::singleShot(0, &app, [&] { app.exit(workspace.smokeTest() ? 0 : 1); });

@@ -11,7 +11,7 @@ Homebase brings the database, Board, and engine tournament workflows into one of
 | `cli` | `chesscore` | `ocdb-cli` for headless database operations and benchmarks |
 | `services` | `chesscore`, Qt Core, Qt Network | External process jobs and user-initiated Syzygy downloads |
 | `viewmodels` | `chesscore`, Qt Core and Gui | QObject state and commands, item models, and undo |
-| `app` | `viewmodels`, `services`, `titania::ui_docking`, Qt Widgets and Svg | Five independent top-level dark desktop windows |
+| `app` | `viewmodels`, `services`, `titania::ui_docking`, Qt Widgets and Svg | Seven independent top-level dark desktop windows |
 
 The desktop links the C++ model through the view models. External consumers use the C ABI. Core owns database file access, and services will own process launch. Disk I/O and long jobs will run off the GUI thread. The format and ABI are independently versioned.
 
@@ -26,6 +26,7 @@ The supported desktop platform is Windows 10 version 1809 or later and Windows 1
 - **Engine Tournaments** runs bundled fastchess as a child process. The setup defines participants, paired round-robin rounds, clocks and concurrency. Structured events drive live games and standings. Completed PGN records are copied to the run archive and queued for background import into Clipbase.
 - **Opening Books** looks up standard Polyglot positions by key and traverses book moves for PGN survey export. Services run Polyglot's `make-book` command through `QProcess` and publish the result only when the tool succeeds.
 - **PGN Tools** filters, cleans, joins and splits PGN files and databases with pgn-extract. The output is a new PGN file or folder, which can then be imported into Clipbase.
+- **PGN Source** edits a PGN file of any size in place. It lists the games, shows one game as text beside a board that follows it, changes tag values across games, and checks the file with the importer's rules.
 
 Navigation opens one maximized shell of each type with a native title bar and a status bar. F11 toggles fullscreen. Saved databases and Board windows will become keyed to the open database and game as their data workflows arrive. The theme, accent, Settings window, About and dock styling come from `titania-ui` and are application-wide. Settings live under `HKCU\Software\Titania\Homebase`. The first 0.4.0 start copies them from the 0.3.0 location, `HKCU\Software\Homebase\Homebase`.
 
@@ -72,23 +73,25 @@ Legacy databases open directly. Each edited game is stored as a complete native 
 5. **Engines** — Stockfish analysis, fastchess tournaments, Syzygy probing and download management.
 6. **Positions** — position index, exact search, opening tree, cached statistics.
 7. **Tools and views** — pgn-extract and Ordo integrations, notation views, and crosstables.
-8. **Hardening** — integrity checks, compaction, crash recovery, and installer upgrades.
+8. **PGN source** — editing PGN files in place: index, source editor, board, tag changes, check, and saving.
+9. **Hardening** — integrity checks, compaction, crash recovery, and installer upgrades.
 
 ## PGN source editing
 
 Decided 9 December 2026: editing PGN files as text belongs in Homebase. The planned standalone PGN editor (Jupiter Edit's EditPGN, later JupiterPGN) will not be built; the other Jupiter editors are planned in `D:\titania\jupiter-shared\docs\plan.md`.
 
-Homebase will gain a PGN source workspace for files that are edited where they are rather than imported:
+Decided 20 December 2026, with the first version in 0.17.0:
 
-- Open a PGN file of any size, including tournament files over 10 GB. The file is memory-mapped and indexed in the background (game starts and the main tags), the game list fills while the scan runs, and a game opens as source with PGN highlighting.
-- The Board follows the game being edited. A move played on the board, a comment, a NAG or a tag change becomes a source edit; text that does not parse marks the board out of date instead of guessing.
-- Tag changes across many games, and saving by rewriting the whole file to a temporary sibling with progress and cancel, leaving the original intact until the rewrite succeeds.
-- The planned tools act on the open file as well as on databases: pgn-extract to clean, split and filter, Stockfish to annotate as comments and variations, Ordo to rate the file's results.
+- **The core is C++ in `chesscore`.** The behavior of Jupiter Edit's `core\pgn` was rewritten instead of linked as Rust. The source editor and the importer then share one tokenizer and one rules library (the pinned chess-library), so a game that imports also edits without a problem, and the build needs no second compiler.
+- **The editor is a `QPlainTextEdit`** on a `QTextDocument` that the view model owns. Only one game is in the editor at a time, so the text is small, and screen readers can read it. The Scintilla editor of `jupiter-shared` has neither highlighting nor accessibility yet.
+- **The file is read with positional reads instead of a memory map.** A failing disk or share then gives an error message and not a crash, and the file can be replaced by a save. Homebase keeps it open without write sharing: other programs can read it but not change it while its index is in use.
 
-Sources to reuse:
+How it works:
 
-- `D:\jupiter\edit\core\pgn` (Rust): the memory-mapped game index (about 50 bytes a game), tokens, replay and lossless saving, with tests.
-- The Jupiter first-workflows plan for EditPGN (`D:\jupiter\_planning\edit-family_first-workflows.md`) for the workflow and its exclusions.
-- `jupiter-shared`, once built: the document session (undo, encodings, safe saving) and the Scintilla source editor.
+- `PgnSource` indexes the file in 8 MiB blocks on worker threads. Each game takes 48 bytes: its offset and the IDs of ten tag values, which are stored once each. A tag at the start of a line begins a game when moves came before it, and an `Event` tag after an empty line always does, even in an unclosed comment. Workers begin at such a tag, so the result is the same as that of one pass over the file.
+- Edits stay in memory until a save. An edited game keeps its bytes outside the changed part, with the file's line breaks and encoding. A character that Windows-1252 lacks turns that game into UTF-8. A tag change across games changes only value IDs, and the tags are written when a game is opened or saved.
+- `read_source_game` reads one game with the importer's tokenizer and records where each tag, move, comment and variation is. The board, tag table and annotation commands return text edits from it. They are steps in the undo history of the text. A problem stops these commands and marks the board out of date from that place on. Tags can still be corrected.
+- Saving writes the whole file to `<name>.homebase-save` beside it, flushes it and renames it over the original. A cancelled or failed save removes it. New offsets are computed while writing. The file is indexed again only when an edit changed how it divides into games.
+- Games of more than 4 MB can be listed, checked and saved, but not opened in the editor.
 
-To decide before this work starts: whether `core\pgn` is linked as Rust (stack §1.1) or its behaviour moves into `chesscore`, and which chess rules library Homebase keeps, its pinned chess-library or the Rust `titania-chess` that Jupiter Edit vendored. The workspace is not yet placed among the build phases above.
+Not built yet: adding a game, promoting a variation, text search inside games, and tools that write their results into the open file. pgn-extract, Stockfish and Ordo use the saved file through PGN Tools and Clipbase.

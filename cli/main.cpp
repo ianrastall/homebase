@@ -2,8 +2,11 @@
 #include <chesscore/player_names.hpp>
 #include <chesscore/version.hpp>
 #include <chesscore/opening_tree.hpp>
+#include <chesscore/pgn_source.hpp>
 
+#include <chrono>
 #include <cstdio>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -67,6 +70,66 @@ int export_games(const path& database, const path& destination)
     return report(chesscore::export_databases(std::span(&database, 1), destination), "Exported");
 }
 
+class Stopwatch {
+public:
+    // Milliseconds since the last call.
+    long long lap()
+    {
+        const auto now = std::chrono::steady_clock::now();
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - start_).count();
+        start_ = now;
+        return elapsed;
+    }
+
+private:
+    std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
+};
+
+std::shared_ptr<chesscore::PgnSource> index_pgn(const path& file, Stopwatch& watch)
+{
+    auto source = chesscore::PgnSource::open(file);
+    if (!source) throw std::runtime_error(source.error());
+    if (const auto scanned = (*source)->scan(); !scanned) throw std::runtime_error(scanned.error());
+    std::cerr << "Indexed " << (*source)->status().games << " games in " << watch.lap() << " ms.\n";
+    return std::move(*source);
+}
+
+int check_pgn(const path& file)
+{
+    using chesscore::PgnColumn;
+    Stopwatch watch;
+    const auto source = index_pgn(file, watch);
+    const auto problems = source->check();
+    if (!problems) throw std::runtime_error(problems.error());
+    for (const auto& problem : *problems)
+        std::cout << problem.game + 1 << '\t' << source->value(problem.game, PgnColumn::white) << '\t'
+                  << source->value(problem.game, PgnColumn::black) << '\t' << problem.message << '\n';
+    std::cerr << problems->size() << " games have problems. Checked in " << watch.lap() << " ms.\n";
+    return problems->empty() ? 0 : 1;
+}
+
+int change_pgn_tag(std::span<const path> args)
+{
+    using chesscore::PgnColumn;
+    const auto utf8 = [](const path& text) {
+        const auto bytes = text.u8string();
+        return std::string(bytes.begin(), bytes.end());
+    };
+    const std::pair<const char*, std::vector<PgnColumn>> names[]{{"player", {PgnColumn::white, PgnColumn::black}}, {"event", {PgnColumn::event}},
+        {"site", {PgnColumn::site}}, {"date", {PgnColumn::date}}, {"round", {PgnColumn::round}}, {"eco", {PgnColumn::eco}}};
+    const auto* const tag = std::ranges::find_if(names, [&](const auto& name) { return args[2] == name.first; });
+    if (tag == std::end(names)) throw std::runtime_error("unknown tag; use player, event, site, date, round or eco");
+    Stopwatch watch;
+    const auto source = index_pgn(args[0], watch);
+    const auto changed = source->change_value(tag->second, utf8(args[3]), utf8(args[4]));
+    if (!changed) throw std::runtime_error(changed.error());
+    std::cerr << "Changed " << *changed << " games in " << watch.lap() << " ms.\n";
+    if (exists(args[1])) throw std::runtime_error("the output file already exists");
+    if (const auto saved = source->save(args[1]); !saved) throw std::runtime_error(saved.error());
+    std::cerr << "Saved in " << watch.lap() << " ms.\n";
+    return 0;
+}
+
 int run(std::span<const path> args)
 {
     if (args.empty() || (args.size() == 1 && args[0] == "--help")) {
@@ -79,6 +142,8 @@ int run(std::span<const path> args)
                   << "  ocdb-cli export-player-names <database.ocdb> <names.tsv>\n"
                   << "  ocdb-cli pack-player-names <names.tsv> <names.bin>\n"
                   << "  ocdb-cli normalize-player-names <database.ocdb> <names.tsv|names.bin> <output.ocdb>\n"
+                  << "  ocdb-cli check-pgn <file.pgn>\n"
+                  << "  ocdb-cli change-pgn-tag <input.pgn> <output.pgn> <player|event|site|date|round|eco> \"<old value>\" \"<new value>\"\n"
                   << "  ocdb-cli --version\n";
         return 0;
     }
@@ -146,6 +211,8 @@ int run(std::span<const path> args)
         std::cerr << "Replaced " << normalized->replacements << " player-name tags in " << normalized->games << " games.\n";
         return 0;
     }
+    if (args[0] == "check-pgn" && args.size() == 2) return check_pgn(args[1]);
+    if (args[0] == "change-pgn-tag" && args.size() == 6) return change_pgn_tag(args.subspan(1));
 
     std::cerr << "Invalid arguments. Run ocdb-cli --help.\n";
     return 2;

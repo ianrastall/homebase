@@ -27,11 +27,11 @@ Event annotation_event(const MoveAnnotation& annotation)
     switch (annotation.kind) {
     case AnnotationKind::comment:
         if (annotation.text.contains('}')) throw std::runtime_error("a PGN comment cannot contain a closing brace");
-        return {EventKind::comment, 0, annotation.text};
+        return {EventKind::comment, 0, 0, annotation.text};
     case AnnotationKind::line_comment:
         if (annotation.text.find_first_of("\r\n") != std::string::npos) throw std::runtime_error("a PGN line comment cannot span lines");
-        return {EventKind::line_comment, 0, annotation.text};
-    case AnnotationKind::nag: return {EventKind::nag, annotation.nag, {}};
+        return {EventKind::line_comment, 0, 0, annotation.text};
+    case AnnotationKind::nag: return {EventKind::nag, annotation.nag, 0, {}};
     }
     throw std::runtime_error("invalid annotation kind");
 }

@@ -39,6 +39,19 @@ void ocdb::WorkspaceViewModel::openWindow(Window window)
     emit windowRequested(window);
 }
 
+// The window exists once it is open, so it receives the files.
+void ocdb::WorkspaceViewModel::openPgnSource(const QString& file)
+{
+    openWindow(Window::PgnSource);
+    emit pgnSourceRequested(file);
+}
+
+void ocdb::WorkspaceViewModel::openInPgnTools(const QStringList& files)
+{
+    openWindow(Window::PgnTools);
+    emit pgnToolsRequested(files);
+}
+
 void ocdb::WorkspaceViewModel::importPgn(const QString& source, const QString& destination, PgnTextEncoding encoding)
 {
     startImport(source, destination, encoding, false);

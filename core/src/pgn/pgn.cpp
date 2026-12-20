@@ -116,14 +116,15 @@ std::size_t utf8_width(std::string_view text) noexcept
     return value >= minimum && value <= 0x10ffff && (value < 0xd800 || value > 0xdfff) ? width : 0;
 }
 
+constexpr std::array<unsigned, 32> extensions{
+    0x20ac, 0x81, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021,
+    0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8d, 0x017d, 0x8f,
+    0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
+    0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0x9d, 0x017e, 0x0178
+};
+
 void append_legacy_byte(std::string& output, unsigned value, bool windows1252)
 {
-    constexpr std::array<unsigned, 32> extensions{
-        0x20ac, 0x81, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021,
-        0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8d, 0x017d, 0x8f,
-        0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
-        0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0x9d, 0x017e, 0x0178
-    };
     if (windows1252 && value >= 0x80 && value < 0xa0) {
         value = extensions[value - 0x80];
     }
@@ -202,7 +203,7 @@ Event& add_event(Game& game, EventKind kind, std::uint16_t value = 0)
     return game.events.emplace_back(kind, value);
 }
 
-void read_san(Game& game, std::string_view token)
+void read_san(Game& game, std::string_view token, std::uint32_t end)
 {
     // Tokens are short, so plain loops beat the vectorized library searches here.
     std::size_t start = 0;
@@ -229,14 +230,20 @@ void read_san(Game& game, std::string_view token)
         if (!null_move && !is_san(san)) {
             throw std::runtime_error("unrecognized SAN: " + std::string(san));
         }
-        add_event(game, EventKind::move).text.assign(san);
+        auto& event = add_event(game, EventKind::move);
+        event.text.assign(san);
+        event.end = end - static_cast<std::uint32_t>(token.size() - annotation);
     }
     if (annotation != token.size()) {
-        add_event(game, EventKind::nag, symbolic_nag(token.substr(annotation)));
+        add_event(game, EventKind::nag, symbolic_nag(token.substr(annotation))).end = end;
     }
 }
 
 }
+
+std::string decode_text(std::string text, PgnEncoding encoding) { return utf8(std::move(text), encoding); }
+std::size_t utf8_sequence(std::string_view text) noexcept { return utf8_width(text); }
+const std::array<unsigned, 32>& windows1252_extensions() noexcept { return extensions; }
 
 PgnReader::PgnReader(std::string_view text, PgnEncoding encoding, bool start_of_input, bool start_of_line)
     : text_(text), encoding_(encoding), start_of_line_(start_of_line)
@@ -362,7 +369,9 @@ void PgnReader::comment(Game& game)
 {
     const bool block = take() == '{';
     auto text = text_until(block ? '}' : '\n', false);
-    add_event(game, block ? EventKind::comment : EventKind::line_comment).text = std::move(text);
+    auto& event = add_event(game, block ? EventKind::comment : EventKind::line_comment);
+    event.text = std::move(text);
+    event.end = static_cast<std::uint32_t>(cursor_);
 }
 
 void PgnReader::header(Tags& tags)
@@ -386,12 +395,18 @@ void PgnReader::header(Tags& tags)
 
 std::optional<Game> PgnReader::next()
 {
+    Game game;
+    if (!read(game)) return std::nullopt;
+    return game;
+}
+
+bool PgnReader::read(Game& game)
+{
     game_bytes_ = 0;
     whitespace();
     if (peek() == eof) {
-        return std::nullopt;
+        return false;
     }
-    Game game;
     game.tags.reserve(24);
     game.events.reserve(128);
     while (peek() == '[' || peek() == '{' || peek() == ';') {
@@ -424,7 +439,7 @@ std::optional<Game> PgnReader::next()
                 }
                 --depth;
             }
-            add_event(game, c == '(' ? EventKind::branch : EventKind::end_branch);
+            add_event(game, c == '(' ? EventKind::branch : EventKind::end_branch).end = static_cast<std::uint32_t>(cursor_);
         } else if (c == '$') {
             take();
             std::uint32_t nag = 0;
@@ -437,7 +452,7 @@ std::optional<Game> PgnReader::next()
                     throw std::runtime_error("numeric annotation glyph is out of range");
                 }
             }
-            add_event(game, EventKind::nag, static_cast<std::uint16_t>(nag));
+            add_event(game, EventKind::nag, static_cast<std::uint16_t>(nag)).end = static_cast<std::uint32_t>(cursor_);
         } else {
             const auto token = symbol();
             if (const auto result = parse_result(token)) {
@@ -450,9 +465,10 @@ std::optional<Game> PgnReader::next()
                 }
                 game.result = *result;
                 game.result_index = static_cast<std::uint32_t>(game.events.size());
+                game.result_end = static_cast<std::uint32_t>(cursor_);
                 break;
             }
-            read_san(game, token);
+            read_san(game, token, static_cast<std::uint32_t>(cursor_));
         }
     }
     whitespace();
@@ -460,7 +476,7 @@ std::optional<Game> PgnReader::next()
         comment(game);
         whitespace();
     }
-    return game;
+    return true;
 }
 
 std::size_t GameStarts::next(std::string_view text, std::size_t from)
