@@ -226,7 +226,7 @@ void RatingsViewModel::setExecutable(const QString& path)
     emit changed();
 }
 
-void RatingsViewModel::calculate(RatingSource source, const RatingOptions& options)
+void RatingsViewModel::calculate(ListedGames source, const RatingOptions& options)
 {
     auto& state = *state_;
     if (busy() || !source.sources) return;

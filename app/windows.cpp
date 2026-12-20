@@ -4,6 +4,7 @@
 #include "board_annotations.hpp"
 #include "board_analysis_pane.hpp"
 #include "board_explorer.hpp"
+#include "board_notation.hpp"
 #include "opening_tree_pane.hpp"
 #include "board_syzygy_pane.hpp"
 #include "chessboard_widget.hpp"
@@ -11,11 +12,13 @@
 #include "ratings_pane.hpp"
 #include "tournament_panes.hpp"
 #include "catalog_pane.hpp"
+#include "crosstable_pane.hpp"
 #include "game_preview_pane.hpp"
 
 #include <ocdb/game_preview_view_model.hpp>
 #include <ocdb/board_analysis_view_model.hpp>
 #include <ocdb/board_syzygy_view_model.hpp>
+#include <ocdb/crosstable_view_model.hpp>
 #include <ocdb/pgn_extract_view_model.hpp>
 #include <ocdb/tournament_view_model.hpp>
 #include <ocdb/game_table_model.hpp>
@@ -578,7 +581,25 @@ void buildDatabase(ads::CDockManager& manager, QMainWindow& window, ocdb::Worksp
     playerActions();
     tabs->addTab(games, QObject::tr("Games"));
     tabs->addTab(ocdb::ui::makeCatalogPane(viewModel, Section::Players, nameTemplate, normalize), QObject::tr("Players"));
-    tabs->addTab(ocdb::ui::makeCatalogPane(viewModel, Section::Tournaments), QObject::tr("Tournaments"));
+    auto* crosstableCommands = new QMenu(QObject::tr("&Crosstable"), &window);
+    crosstableCommands->setObjectName(QStringLiteral("crosstableCommands"));
+    auto* showCrosstable = crosstableCommands->addAction(QObject::tr("Show Tournament Crosstable"));
+    showCrosstable->setObjectName(QStringLiteral("showCrosstable"));
+    tabs->addTab(ocdb::ui::makeCatalogPane(viewModel, Section::Tournaments, nullptr, nullptr, showCrosstable), QObject::tr("Tournaments"));
+    auto* crosstable = ocdb::ui::makeCrosstablePane(viewModel, *crosstableCommands);
+    tabs->addTab(crosstable, QObject::tr("Crosstable"));
+    // The Tournaments pane handles the command first: it filters the games, which selects the Games tab.
+    QObject::connect(showCrosstable, &QAction::triggered, tabs, [tabs, crosstable] { tabs->setCurrentWidget(crosstable); });
+    // While the Games tab is busy, its filter is about to replace the listed games.
+    const auto tableBusy = std::make_shared<bool>(true);
+    const auto activateCrosstable = [=, &viewModel] {
+        viewModel.crosstable().setActive(tabs->currentWidget() == crosstable && !*tableBusy);
+    };
+    QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::gameTableBusy, tabs, [=](bool busy) {
+        *tableBusy = busy;
+        activateCrosstable();
+    });
+    QObject::connect(tabs, &QTabWidget::currentChanged, tabs, activateCrosstable);
     auto* ratingCommands = new QMenu(QObject::tr("&Ratings"), &window);
     ratingCommands->setObjectName(QStringLiteral("ratingCommands"));
     tabs->addTab(ocdb::ui::makeRatingsPane(viewModel, *ratingCommands), QObject::tr("Ratings"));
@@ -660,6 +681,9 @@ void buildBoard(ads::CDockManager& manager, QMainWindow& window, ocdb::Workspace
     auto* side = new QLabel(&status);
     status.addWidget(side);
     const auto panes = ocdb::ui::makeGamePreviewPanes(model, QObject::tr("No game open"), side);
+    auto* notationMenu = new QMenu(QObject::tr("&Notation View"), &window);
+    notationMenu->setObjectName(QStringLiteral("notationCommands"));
+    ocdb::ui::addNotationViews(panes.notation, model, *notationMenu);
     auto* analysis = new ocdb::BoardAnalysisViewModel(model, &window);
     QObject::connect(analysis, &ocdb::BoardAnalysisViewModel::saveRequested, &workspace, &ocdb::WorkspaceViewModel::saveBoardGame);
     panes.chessboard->setEvaluationWidget(ocdb::ui::makeEvaluationBar(*analysis));
@@ -785,6 +809,10 @@ void ocdb::ui::buildWindow(QMainWindow& window, WorkspaceViewModel::Window kind,
             viewMenu->addAction(panel->toggleViewAction());
         }
     }
+    if (kind == Window::Board) {
+        viewMenu->addSeparator();
+        viewMenu->addMenu(window.findChild<QMenu*>(QStringLiteral("notationCommands")));
+    }
     if (kind == Window::Database) {
         auto* games = window.menuBar()->addMenu(QObject::tr("&Games"));
         auto* open = games->addAction(QObject::tr("Open on Board"));
@@ -795,6 +823,7 @@ void ocdb::ui::buildWindow(QMainWindow& window, WorkspaceViewModel::Window kind,
         QObject::connect(table->selectionModel(), &QItemSelectionModel::currentChanged, open, refresh);
         QObject::connect(table->model(), &QAbstractItemModel::modelReset, open, refresh);
         QObject::connect(open, &QAction::triggered, table, [table, &viewModel] { viewModel.openGameOnBoard(table->currentIndex().row()); });
+        window.menuBar()->addMenu(window.findChild<QMenu*>(QStringLiteral("crosstableCommands")));
         window.menuBar()->addMenu(window.findChild<QMenu*>(QStringLiteral("ratingCommands")));
         refresh();
     } else if (kind == Window::Board) {

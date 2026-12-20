@@ -324,7 +324,8 @@ bool ocdb::ui::Workspace::smokeTest()
             auto* table = opened->findChild<QTableView*>(QStringLiteral("gameTable"));
             auto* columns = opened->findChild<QPushButton*>(QStringLiteral("gameColumns"));
             auto* tabs = opened->findChild<QTabWidget*>(QStringLiteral("databaseTabs"));
-            if (!table || table->model()->columnCount() < 40 || !columns || !columns->menu() || !tabs || tabs->count() != 4 ||
+            if (!table || table->model()->columnCount() < 40 || !columns || !columns->menu() || !tabs || tabs->count() != 5 ||
+                !opened->findChild<QTableView*>(QStringLiteral("crosstable")) || !opened->findChild<QAction*>(QStringLiteral("showCrosstable")) ||
                 !opened->findChild<QTableView*>(QStringLiteral("ratingsTable")) || !opened->findChild<QAction*>(QStringLiteral("calculateRatings")) ||
                 !opened->findChild<QTableView*>(QStringLiteral("playersTable")) ||
                 !opened->findChild<QTableView*>(QStringLiteral("tournamentsTable")) ||
@@ -345,6 +346,8 @@ bool ocdb::ui::Workspace::smokeTest()
                 !syzygy || !syzygy->findChild<QTableView*>(QStringLiteral("syzygyMoves")) ||
                 !opened->findChild<QAction*>(QStringLiteral("manageSyzygyFiles")) ||
                 !opened->findChild<QWidget*>(QStringLiteral("boardEvaluationBar")) ||
+                !opened->findChild<QTextBrowser*>(QStringLiteral("gameNotation")) ||
+                !opened->findChild<QTableView*>(QStringLiteral("scoreSheet")) ||
                 !opened->findChild<QWidget*>(QStringLiteral("boardExplorer")) ||
                 !opened->findChild<QTableView*>(QStringLiteral("openingTreeMoves")) ||
                 !opened->findChild<QWidget*>(QStringLiteral("boardSurvey"))) {

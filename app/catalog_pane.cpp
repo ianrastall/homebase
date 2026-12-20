@@ -16,7 +16,7 @@
 #include <memory>
 
 QWidget* ocdb::ui::makeCatalogPane(WorkspaceViewModel& workspace, GameCatalogViewModel::Section section,
-    QAction* templateAction, QAction* normalizeAction)
+    QAction* templateAction, QAction* normalizeAction, QAction* crosstableAction)
 {
     const bool players = section == GameCatalogViewModel::Section::Players;
     auto& catalog = workspace.catalog();
@@ -66,7 +66,7 @@ QWidget* ocdb::ui::makeCatalogPane(WorkspaceViewModel& workspace, GameCatalogVie
     auto* cancel = new QPushButton(QObject::tr("Cancel"), pane);
     auto* open = new QPushButton(QObject::tr("Show games"), pane);
     footer->addWidget(status, 1);
-    for (auto* action : {templateAction, normalizeAction}) {
+    for (auto* action : {templateAction, normalizeAction, crosstableAction}) {
         if (!action) continue;
         auto* button = new QToolButton(pane);
         button->setDefaultAction(action);
@@ -87,6 +87,7 @@ QWidget* ocdb::ui::makeCatalogPane(WorkspaceViewModel& workspace, GameCatalogVie
         cancel->setVisible(catalog.busy());
         retry->setVisible(catalog.hasSources() && !catalog.ready() && !catalog.busy());
         open->setEnabled(canSearch && !*tableBusy && table->currentIndex().isValid());
+        if (crosstableAction) crosstableAction->setEnabled(open->isEnabled());
         if (!catalog.status().isEmpty()) {
             status->setText(catalog.status());
         } else if (!catalog.hasSources()) {
@@ -120,6 +121,7 @@ QWidget* ocdb::ui::makeCatalogPane(WorkspaceViewModel& workspace, GameCatalogVie
     };
     QObject::connect(table, &QTableView::activated, pane, showGames);
     QObject::connect(open, &QPushButton::clicked, pane, [=] { showGames(table->currentIndex()); });
+    if (crosstableAction) QObject::connect(crosstableAction, &QAction::triggered, pane, [=] { showGames(table->currentIndex()); });
     refresh();
     return pane;
 }

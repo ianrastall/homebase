@@ -35,6 +35,16 @@ struct BoardVariation {
     QString title;
 };
 
+// One move of the complete game in reading order. Variations follow the move they replace.
+struct NotationMove {
+    quint64 node = 0;
+    int depth = 0;           // Zero for the main line.
+    bool startsLine = false; // The first move of a variation, or a line that resumes after one.
+    QString text;
+    QString before; // Comments and symbols.
+    QString after;
+};
+
 class GamePreviewViewModel final : public QObject {
     Q_OBJECT
 
@@ -69,7 +79,13 @@ public:
     [[nodiscard]] int continuationCount(int ply) const;
     [[nodiscard]] QList<BoardAnnotation> annotations() const;
     [[nodiscard]] QString notationAnnotations(int ply, bool before) const;
+    [[nodiscard]] QString notationSymbols(int ply) const;
     [[nodiscard]] static QString nagLabel(int nag);
+
+    // The complete game, read in parts so that a view never builds all of a large tree.
+    [[nodiscard]] int notationSize() const;
+    [[nodiscard]] int notationIndex() const;
+    [[nodiscard]] QList<NotationMove> notationMoves(int first, int count) const;
 
     [[nodiscard]] services::EnginePosition enginePosition() const;
     [[nodiscard]] services::EngineGame engineGame() const;

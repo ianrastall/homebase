@@ -7,6 +7,7 @@ add_library(viewmodels STATIC src/workspace_view_model.cpp include/ocdb/workspac
     src/tournament_view_model.cpp include/ocdb/tournament_view_model.hpp
     src/pgn_extract_view_model.cpp include/ocdb/pgn_extract_view_model.hpp
     src/ratings_view_model.cpp include/ocdb/ratings_view_model.hpp
+    src/crosstable_view_model.cpp include/ocdb/crosstable_view_model.hpp include/ocdb/listed_games.hpp
     src/book_view_model.cpp include/ocdb/book_view_model.hpp
     src/board_syzygy_view_model.cpp include/ocdb/board_syzygy_view_model.hpp)
 target_include_directories(viewmodels PUBLIC include)

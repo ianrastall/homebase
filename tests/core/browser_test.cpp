@@ -1,3 +1,4 @@
+#include <chesscore/crosstable.hpp>
 #include <chesscore/game_catalog.hpp>
 #include <chesscore/game_editor.hpp>
 #include <chesscore/game_preview.hpp>
@@ -652,4 +653,68 @@ TEST_CASE("A rating pool keeps the largest group of players whose results can be
             CHECK(chesscore::build_rating_pool(rest).value().games.size() == limited.games.size());
         }
     }
+}
+
+TEST_CASE("Crosstables order the players and keep the games of every round")
+{
+    Fixture fixture;
+    const auto game = [](std::string white, std::string black, std::string result, std::string round, std::string elos = {}) {
+        return "[White \"" + white + "\"]\n[Black \"" + black + "\"]\n[Round \"" + round + "\"]\n[Result \"" + result + "\"]\n"
+            + elos + "\n1.e4 " + result + "\n\n";
+    };
+    // A round robin in two sources. A and D tie on points, and A beat the stronger opponent.
+    const auto first = fixture.import("one.ocdb", game("B", "A", "0-1", "3.1", "[WhiteElo \"2400\"]\n[BlackElo \"2500\"]\n")
+        + game("C", "D", "1/2-1/2", "3.2") + game("A", "C", "1/2-1/2", "1"), 3);
+    const auto second = fixture.import("two.ocdb", game("B", "D", "1-0", "1") + game("D", "A", "1-0", "2")
+        + game("C", "B", "0-1", "02") + game("?", "A", "1-0", "2") + game("A", "D", "*", "?"), 5);
+    const std::array sources{first, second};
+    const auto table = chesscore::build_crosstable(sources).value();
+    REQUIRE(table.players.size() == 4);
+    CHECK(table.round_robin);
+    CHECK_FALSE(table.too_many_players);
+    CHECK(table.unnamed == 1);
+    // B 2, A 1.5, D 1.5, C 1. A: beat B (2) and drew C (1). D: beat A (1.5) and drew C (1).
+    CHECK(table.players[0].name == "B");
+    CHECK(table.players[0].half_points == 4);
+    CHECK(table.players[0].tiebreak == 2.5);
+    CHECK(table.players[1].name == "A");
+    CHECK(table.players[1].tiebreak == 2.5);
+    CHECK(table.players[2].name == "D");
+    CHECK(table.players[2].tiebreak == 2.0);
+    CHECK(table.players[3].name == "C");
+    CHECK(table.players[1].elo == 2500);
+    CHECK(table.players[1].performance == 3200);
+    CHECK(table.players[0].performance == 1700);
+    CHECK(table.players[3].performance == 0);
+    CHECK(table.players[1].games == 3);
+    REQUIRE(table.games.size() == 7);
+    CHECK(std::ranges::equal(table.games, std::array{1, 1, 2, 2, 3, 3, 0}, {}, &chesscore::CrosstableGame::round));
+    CHECK(table.games[0].ordinal == 2);
+    CHECK(table.games[4].ordinal == 0);
+    CHECK(table.games[4].white == 0);
+    CHECK(table.games[4].black == 1);
+    CHECK(table.games[4].white_half_points == 0);
+    CHECK(table.games[6].ordinal == 7);
+    CHECK_FALSE(table.games[6].finished);
+
+    const chesscore::GameSelection selection{2, 5};
+    const auto part = chesscore::build_crosstable(sources, &selection).value();
+    CHECK(part.players.size() == 3);
+    CHECK(part.games[1].ordinal == 5);
+    CHECK(chesscore::build_crosstable(sources, nullptr, 4).value().players.size() == 4);
+    const auto limited = chesscore::build_crosstable(sources, nullptr, 3).value();
+    CHECK(limited.too_many_players);
+    CHECK(limited.players.empty());
+    CHECK(chesscore::build_crosstable({}).value().players.empty());
+
+    // Eight players and one round are not a round robin. The winners' opponents scored nothing.
+    std::string swiss;
+    for (int i = 0; i < 8; i += 2) swiss += game("P" + std::to_string(i), "P" + std::to_string(i + 1), i == 0 ? "1/2-1/2" : "1-0", "1");
+    const std::array open{fixture.import("swiss.ocdb", swiss, 4)};
+    const auto rounds = chesscore::build_crosstable(open).value();
+    CHECK_FALSE(rounds.round_robin);
+    CHECK(rounds.players[0].name == "P2");
+    CHECK(rounds.players[0].tiebreak == 0);
+    CHECK(rounds.players[3].name == "P0");
+    CHECK(rounds.players[3].tiebreak == 0.5);
 }

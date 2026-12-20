@@ -111,6 +111,65 @@ QString annotationText(const std::string& text)
 
 }
 
+namespace {
+
+QString annotationLabels(const std::vector<chesscore::MoveAnnotation>& annotations)
+{
+    QStringList labels;
+    for (const auto& item : annotations) {
+        if (item.kind == chesscore::MoveAnnotation::Kind::nag) labels.append(GamePreviewViewModel::nagLabel(item.nag));
+        else labels.append(QStringLiteral("{%1}").arg(annotationText(item.text.substr(0, 512)).simplified()));
+        if (labels.size() == 8 && annotations.size() > 8) {
+            labels.append(QStringLiteral("…"));
+            break;
+        }
+    }
+    return labels.join(u' ');
+}
+
+bool hasComment(const std::vector<chesscore::MoveAnnotation>& annotations)
+{
+    return std::ranges::any_of(annotations, [](const auto& item) { return item.kind != chesscore::MoveAnnotation::Kind::nag; });
+}
+
+struct NotationEntry {
+    chesscore::MoveNode node;
+    int depth;
+    bool startsLine;
+};
+
+std::vector<NotationEntry> readingOrder(const chesscore::GameEditor& editor)
+{
+    // An explicit stack, because a line can be longer than the call stack allows.
+    struct Step {
+        chesscore::MoveNode node;
+        int depth;
+        bool startsLine;
+        bool visited;
+    };
+    std::vector<NotationEntry> entries;
+    std::vector<Step> steps{{0, 0, true, false}};
+    while (!steps.empty()) {
+        const auto step = steps.back();
+        steps.pop_back();
+        const auto& node = editor.node(step.node);
+        if (step.visited) {
+            if (!node.children.empty())
+                steps.push_back({node.children.front(), step.depth, step.node == 0 || entries.back().node != step.node, false});
+            continue;
+        }
+        entries.push_back({step.node, step.depth, step.startsLine});
+        steps.push_back({step.node, step.depth, false, true});
+        if (step.node == 0) continue;
+        const auto& siblings = editor.node(node.parent).children;
+        if (siblings.front() != step.node) continue;
+        for (auto i = siblings.size(); --i > 0;) steps.push_back({siblings[i], step.depth + 1, true, false});
+    }
+    return entries;
+}
+
+}
+
 struct GamePreviewViewModel::State {
     explicit State(GamePreviewViewModel& owner) : task(owner), saveTask(owner) {}
 
@@ -122,6 +181,9 @@ struct GamePreviewViewModel::State {
     quint64 editRevision = 0;
     quint64 explorerRevision = 0;
     std::vector<chesscore::MoveNode> route;
+    std::vector<NotationEntry> notation;
+    std::vector<int> notationIndexes; // By node.
+    quint64 notationRevision = 0;
     std::optional<PreviewBoardPosition> editorPosition;
     QUndoStack history;
     int ply = 0;
@@ -131,6 +193,19 @@ struct GamePreviewViewModel::State {
     LatestTask saveTask;
 
     chesscore::MoveNode currentNode() const { return route[static_cast<std::size_t>(ply)]; }
+
+    const std::vector<NotationEntry>& readNotation()
+    {
+        if (notationRevision == explorerRevision) return notation;
+        notationRevision = explorerRevision;
+        notation = editor ? readingOrder(*editor) : std::vector<NotationEntry>{};
+        notationIndexes.clear();
+        for (std::size_t i = 0; i < notation.size(); ++i) {
+            if (notation[i].node >= notationIndexes.size()) notationIndexes.resize(notation[i].node + 1, -1);
+            notationIndexes[notation[i].node] = static_cast<int>(i);
+        }
+        return notation;
+    }
 
     std::size_t variationIndex() const
     {
@@ -472,17 +547,45 @@ QString GamePreviewViewModel::notationAnnotations(int ply, bool before) const
 {
     if (!editorReady() || ply < 0 || static_cast<std::size_t>(ply) >= state_->route.size()) return {};
     const auto& node = state_->editor->node(state_->route[static_cast<std::size_t>(ply)]);
-    const auto& annotations = before ? node.before : node.after;
-    QStringList labels;
-    for (const auto& item : annotations) {
-        if (item.kind == chesscore::MoveAnnotation::Kind::nag) labels.append(nagLabel(item.nag));
-        else labels.append(QStringLiteral("{%1}").arg(annotationText(item.text.substr(0, 512)).simplified()));
-        if (labels.size() == 8 && annotations.size() > 8) {
-            labels.append(QStringLiteral("…"));
-            break;
+    return annotationLabels(before ? node.before : node.after);
+}
+
+QString GamePreviewViewModel::notationSymbols(int ply) const
+{
+    if (!editorReady() || ply < 0 || static_cast<std::size_t>(ply) >= state_->route.size()) return {};
+    QString symbols;
+    for (const auto& item : state_->editor->node(state_->route[static_cast<std::size_t>(ply)]).after)
+        if (item.kind == chesscore::MoveAnnotation::Kind::nag) symbols += nagLabel(item.nag);
+    return symbols;
+}
+
+int GamePreviewViewModel::notationSize() const { return static_cast<int>(state_->readNotation().size()); }
+
+int GamePreviewViewModel::notationIndex() const
+{
+    if (!editorReady()) return -1;
+    state_->readNotation();
+    return state_->notationIndexes[state_->currentNode()];
+}
+
+QList<NotationMove> GamePreviewViewModel::notationMoves(int first, int count) const
+{
+    QList<NotationMove> moves;
+    const auto& entries = state_->readNotation();
+    const auto last = std::min(static_cast<int>(entries.size()), first + count);
+    for (int i = std::max(0, first); i < last; ++i) {
+        const auto& entry = entries[static_cast<std::size_t>(i)];
+        const auto& node = state_->editor->node(entry.node);
+        NotationMove move{entry.node, entry.depth, entry.startsLine, tr("Starting position"), annotationLabels(node.before), annotationLabels(node.after)};
+        if (entry.node != 0) {
+            // Black's move repeats its number after anything that interrupts the line.
+            const bool numbered = !node.position.white_to_move || entry.startsLine || i == first || hasComment(node.before) ||
+                hasComment(state_->editor->node(node.parent).after);
+            move.text = numbered ? moveLabel(node.position) : QString::fromUtf8(node.position.san);
         }
+        moves.append(std::move(move));
     }
-    return labels.join(u' ');
+    return moves;
 }
 
 bool GamePreviewViewModel::setComment(int index, const QString& text)

@@ -29,11 +29,7 @@ class InlineNotation final : public QTextBrowser {
 public:
     explicit InlineNotation(QWidget* parent) : QTextBrowser(parent)
     {
-        auto notationFont = font();
-        notationFont.setFamilies({QStringLiteral("Cascadia Mono"), QStringLiteral("Consolas"),
-            QFontDatabase::systemFont(QFontDatabase::FixedFont).family()});
-        notationFont.setPointSizeF(std::max(13.0, notationFont.pointSizeF() * 1.3));
-        document()->setDefaultFont(notationFont);
+        document()->setDefaultFont(ocdb::ui::notationFont(font()));
         document()->setDocumentMargin(8);
         setOpenLinks(false);
         setObjectName(QStringLiteral("previewMoves"));
@@ -102,6 +98,14 @@ private:
     int firstPly_ = 0;
 };
 
+}
+
+QFont ocdb::ui::notationFont(QFont font)
+{
+    font.setFamilies({QStringLiteral("Cascadia Mono"), QStringLiteral("Consolas"),
+        QFontDatabase::systemFont(QFontDatabase::FixedFont).family()});
+    font.setPointSizeF(std::max(13.0, font.pointSizeF() * 1.3));
+    return font;
 }
 
 ocdb::ui::GamePreviewPanes ocdb::ui::makeGamePreviewPanes(GamePreviewViewModel& model, const QString& emptyText, QLabel* boardStatus)

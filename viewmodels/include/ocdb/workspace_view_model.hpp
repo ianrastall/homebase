@@ -11,12 +11,15 @@
 #include <thread>
 #include <vector>
 
+namespace chesscore { struct GameSource; }
+
 namespace ocdb {
 
 class GameCatalogViewModel;
 class GamePreviewViewModel;
 class OpeningTreeViewModel;
 class RatingsViewModel;
+class CrosstableViewModel;
 struct RatingOptions;
 
 struct GameTableColumn {
@@ -50,6 +53,7 @@ public:
     [[nodiscard]] GamePreviewViewModel& boardGame() const { return *boardGame_; }
     [[nodiscard]] OpeningTreeViewModel& openingTree() const { return *openingTree_; }
     [[nodiscard]] RatingsViewModel& ratings() const { return *ratings_; }
+    [[nodiscard]] CrosstableViewModel& crosstable() const { return *crosstable_; }
     [[nodiscard]] bool canProcessPlayerNames() const;
     // Rates the games that the Games tab lists, after its filter.
     void calculateRatings(const RatingOptions& options);
@@ -72,6 +76,7 @@ public slots:
     void cancelGameTableWork();
     void previewGame(int row);
     void openGameOnBoard(int row);
+    void openGameOnBoard(const chesscore::GameSource& source, quint64 game, const std::string& positionKey = {});
     void resolveBoardReplacement(bool discard);
     void saveBoardGame();
     void deleteDatabase(const QString& directory);
@@ -133,6 +138,7 @@ private:
     std::unique_ptr<GamePreviewViewModel> boardGame_;
     std::unique_ptr<OpeningTreeViewModel> openingTree_;
     std::unique_ptr<RatingsViewModel> ratings_;
+    std::unique_ptr<CrosstableViewModel> crosstable_;
     QString deletingDatabase_;
     bool importing_ = false;
     std::jthread pageWorker_;

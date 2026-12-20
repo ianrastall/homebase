@@ -264,4 +264,23 @@ Debug and Release passed all six checks, including the Ordo and pgn-extract inte
 
 Ordo is not in the installer. `--show-all-windows` now opens PGN Tools too.
 
-Phase 7 continues with notation views and crosstables. The PGN source workspace described in `docs/architecture.md` has no phase yet.
+## 0.16.0 Notation views and crosstables
+
+The Board's Text tab shows the selected line, the full game with its variations, or a score sheet. The Database window has a Crosstable tab that uses the listed games, with a column for each opponent or each round, and the Tournaments tab opens the crosstable of an event.
+
+Release timings on the 16-thread workstation, from the request to the finished table:
+
+| Games | Players | Time |
+| --- | --- | --- |
+| Super Cuba, 228,707 games, refused as too many players | more than 2,000 | 11 ms |
+| Super Cuba filtered to "Capablanca in Memoriam", 6,343 games, including the filter | 1,247 | 77 ms |
+| The same games by opponent, 1,247 columns | 1,247 | 17 ms |
+| 2024 Olympiad, 4,048 games | 928 | 30 ms |
+
+The longest gap between GUI events was 24 ms. Copying the 1,247-column table took 94 ms on the GUI thread.
+
+The notation was measured on a generated game with 49,200 moves in 400 variations. Changing to the full game took 65 ms, including flattening the tree, and a new move took 26 ms. Stepping through the 400-move main line in the selected-line view averaged 1.9 ms, with a longest step of 17 ms. In a 41-move game from Super Cuba, a step averaged under 1 ms in all three views.
+
+Debug and Release passed all six checks, including the Ordo and pgn-extract integration tests, and headless Release passed all three. `HomebaseSetup.exe` in the project root upgraded `D:\Homebase` from 0.15.0 to 0.16.0. The installed app passed its native smoke check with the Qt SDK off `PATH` and launched from Start. The new views were checked in offscreen renders and by tests, not by hand in the installed app.
+
+Phase 7 is complete. The PGN source workspace described in `docs/architecture.md` has no phase yet.

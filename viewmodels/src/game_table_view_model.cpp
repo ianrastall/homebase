@@ -1,4 +1,5 @@
 #include <ocdb/workspace_view_model.hpp>
+#include <ocdb/crosstable_view_model.hpp>
 #include <ocdb/game_catalog_view_model.hpp>
 #include <ocdb/game_preview_view_model.hpp>
 #include <ocdb/opening_tree_view_model.hpp>
@@ -112,6 +113,14 @@ struct WorkspaceViewModel::GameTableState {
         return target;
     }
 
+    [[nodiscard]] ListedGames listedGames() const
+    {
+        QStringList scope{displayedTitle};
+        for (const auto& part : {displayedFilter.scopeLabel, displayedFilter.player, displayedFilter.event, displayedFilter.year})
+            if (!part.isEmpty()) scope += part;
+        return {visibleSources, displayedFilter.empty() ? nullptr : cachedSelection, scope.join(QStringLiteral(" · "))};
+    }
+
     [[nodiscard]] bool displays(const QString& directory) const
     {
         return visibleSources && std::ranges::any_of(*visibleSources, [&](const auto& source) {
@@ -124,7 +133,8 @@ WorkspaceViewModel::WorkspaceViewModel(QObject* parent)
     : QObject(parent), clipbase_(QDir::temp().filePath(QStringLiteral("Homebase-Clipbase-XXXXXX"))),
       gameTable_(std::make_unique<GameTableState>()), catalog_(std::make_unique<GameCatalogViewModel>()),
       preview_(std::make_unique<GamePreviewViewModel>()), boardGame_(std::make_unique<GamePreviewViewModel>()),
-      openingTree_(std::make_unique<OpeningTreeViewModel>(*boardGame_)), ratings_(std::make_unique<RatingsViewModel>())
+      openingTree_(std::make_unique<OpeningTreeViewModel>(*boardGame_)), ratings_(std::make_unique<RatingsViewModel>()),
+      crosstable_(std::make_unique<CrosstableViewModel>())
 {
     connect(this, &WorkspaceViewModel::importingChanged, this, [this](bool busy) {
         if (!busy) importTournamentGames();
@@ -153,6 +163,8 @@ WorkspaceViewModel::WorkspaceViewModel(QObject* parent)
     connect(ratings_.get(), &RatingsViewModel::playerRequested, this, [browse](const QString& player) {
         browse(player.toStdString(), tr("Player %1").arg(player));
     });
+    connect(crosstable_.get(), &CrosstableViewModel::gameRequested, this,
+        [this](const chesscore::GameSource& source, quint64 game) { openGameOnBoard(source, game); });
     connect(catalog_.get(), &GameCatalogViewModel::tournamentRequested, this,
         [browse](const QString& event, const QString& site, quint32 edition) {
             QStringList label{tr("Tournament %1").arg(event), site, GameCatalogViewModel::formatDate(edition)};
@@ -228,22 +240,26 @@ void WorkspaceViewModel::previewGame(int row)
 
 void WorkspaceViewModel::openGameOnBoard(int row)
 {
-    auto target = gameTable_->gameAt(row);
-    if (!target || (!deletingDatabase_.isEmpty() && absoluteDatabasePath(QString::fromStdWString(target->source.path.wstring()))
-            .compare(deletingDatabase_, Qt::CaseInsensitive) == 0)) return;
-    const bool same = boardGame_->isEditing(target->source, target->game);
+    if (const auto target = gameTable_->gameAt(row)) openGameOnBoard(target->source, target->game, target->positionKey);
+}
+
+void WorkspaceViewModel::openGameOnBoard(const chesscore::GameSource& source, quint64 game, const std::string& positionKey)
+{
+    if (!deletingDatabase_.isEmpty() && absoluteDatabasePath(QString::fromStdWString(source.path.wstring()))
+            .compare(deletingDatabase_, Qt::CaseInsensitive) == 0) return;
+    const bool same = boardGame_->isEditing(source, game);
     if (same || boardGame_->saving()) {
-        if (same) boardGame_->goToMainLinePosition(target->positionKey);
+        if (same) boardGame_->goToMainLinePosition(positionKey);
         openWindow(Window::Board);
         return;
     }
     if (boardGame_->modified()) {
-        gameTable_->boardTarget = std::move(target);
+        gameTable_->boardTarget = BoardTarget{source, game, positionKey};
         openWindow(Window::Board);
         emit boardReplacementRequested();
         return;
     }
-    boardGame_->loadEditor(target->source, target->game, target->positionKey);
+    boardGame_->loadEditor(source, game, positionKey);
     openWindow(Window::Board);
 }
 
@@ -537,6 +553,7 @@ void WorkspaceViewModel::runGameTableRequest()
                         data.visibleGames = std::move(result.references);
                         data.first = request.first;
                         data.displayedTitle = request.title;
+                        crosstable_->setGames(data.listedGames());
                         preview_->clear();
                         if (filterChanged) emit gameTableFilter(data.filter.player, data.filter.event, data.filter.year, data.filter.scopeLabel);
                         emit gameTableSource(request.title, result.games, result.sourceGames);
@@ -575,11 +592,7 @@ void WorkspaceViewModel::calculateRatings(const RatingOptions& options)
 {
     const auto& data = *gameTable_;
     if (data.working || !data.visibleSources) return;
-    const auto& filter = data.displayedFilter;
-    QStringList scope{data.displayedTitle};
-    for (const auto& part : {filter.scopeLabel, filter.player, filter.event, filter.year})
-        if (!part.isEmpty()) scope += part;
-    ratings_->calculate({data.visibleSources, filter.empty() ? nullptr : data.cachedSelection, scope.join(QStringLiteral(" · "))}, options);
+    ratings_->calculate(data.listedGames(), options);
 }
 
 void WorkspaceViewModel::refreshTournamentClipbase()

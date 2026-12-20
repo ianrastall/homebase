@@ -31,6 +31,12 @@ Open **Players** to see game counts, scores as White and Black, Elo ranges, and 
 
 Select a row in **Games** to replay its main line in **Game Preview**. Double-click a game or choose **Games → Open on Board** to edit it on the larger board. Click moves in the inline notation or use the navigation buttons to step through the selected line. At a branch, choose a move from **Continuations**. **Return to Main Line** takes you back to the main line at the fork. The Board status bar shows whose turn it is. Press **F11** to toggle fullscreen.
 
+Choose how the Board shows the moves with **View** above the notation, or with **View → Notation View**. The choice is remembered.
+
+- **Selected Line** shows the line on the board.
+- **Full Game** shows every variation and comment, with each variation indented below the move it replaces. Click any move to go to it. Large games are shown in parts, with **Earlier moves** and **Later moves** at the ends.
+- **Score Sheet** lists the selected line in White and Black columns. Point at a move to read its comments.
+
 Drag a piece to enter a legal move. Playing a recorded continuation follows that line. Playing a new move adds a variation or extends the current line. Use the **Game** menu to promote a variation, demote the main continuation at a fork, or delete the line from the selected move. Use **Annotations** to add, edit, and remove comments and numeric annotation glyphs (NAGs). **Edit** provides Undo and Redo.
 
 The **Explorer** lists the main line and nested variations. Select a line to jump to its first position. The wider **Notation** dock shares the right sidebar with **Analysis** and **Annotations**. Drag the dock dividers to resize them, and use **View** to reopen a closed dock.
@@ -83,6 +89,18 @@ Add PGN files or `.ocdb` databases, set the options, and select **Write Output**
 - **Set ECO codes from the moves** needs `eco.pgn` in the same folder as `pgn-extract.exe`. It replaces the codes already in the games.
 
 pgn-extract leaves out games it cannot read, for example when a move is illegal. The result shows how many games were left out, and `<name>-report.txt` lists the problems with their line numbers. When you split, both extra files are in the output folder. Cancelling, a failure, or a full disk leaves no output.
+
+## Crosstables
+
+Select an event in the **Tournaments** tab and choose **Show Tournament Crosstable**. You can also filter the Games tab and open the **Crosstable** tab, which always uses the games that the Games tab lists, up to 2,000 players.
+
+**Layout** has three choices:
+
+- **By Opponent** gives each player a column with the results against them. More than four games between two players are shown as points out of games.
+- **By Round** gives each round a column. `12w½` is a draw with White against player 12, and `*` marks an unfinished game. Without round numbers, each player's games are counted in order.
+- **Automatic** uses the first layout when at least 60 percent of the pairs met, and the second otherwise.
+
+Players with equal points are ordered by Sonneborn-Berger when at least 60 percent of the pairs met, and by Buchholz otherwise. Both count only the listed games, so they can differ from the official table when byes or games are missing. Double-click a result to open its game. **Copy Crosstable** copies the table for a spreadsheet, and **Export Crosstable as CSV…** saves it. Each spelling of a name is a separate player.
 
 ## Player ratings
 

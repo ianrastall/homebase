@@ -5,6 +5,7 @@
 #include <chesscore/game_table.hpp>
 
 #include "catalog_builder.hpp"
+#include "crosstable_builder.hpp"
 #include "rating_builder.hpp"
 #include "game_record.hpp"
 #include "game/board_position.hpp"
@@ -1272,6 +1273,36 @@ std::expected<RatingPool, std::string> build_rating_pool(std::span<const GameSou
         for (std::size_t i = 1; i < slices.size(); ++i) builder.merge(std::move(slices[i]), stop);
         if (stop.stop_requested()) throw std::runtime_error("rating pool cancelled");
         return builder.finish(minimum_games, stop);
+    } catch (const std::exception& error) {
+        return std::unexpected(error.what());
+    }
+}
+
+std::expected<Crosstable, std::string> build_crosstable(std::span<const GameSource> sources, const GameSelection* selection,
+    std::size_t maximum_players, std::stop_token stop, const SortObserver& observer)
+{
+    try {
+        const auto offsets = source_offsets(sources);
+        const auto total = selection ? selection->size() : offsets.back();
+        std::vector<CrosstableBuilder> slices(scan_count(total), CrosstableBuilder(maximum_players));
+        parallel_scan(total, slices.size(), stop, observer,
+            [&](std::size_t slice, std::uint64_t first, std::uint64_t last, auto& scanned, std::stop_token work_stop) {
+                HeaderProjection projection;
+                const auto visit = [&](std::uint64_t row, std::string_view body) {
+                    slices[slice].add(projection.catalog_headers(body), selection ? (*selection)[row] : static_cast<std::uint32_t>(row));
+                };
+                if (selection) scan_rows(sources, offsets, first, last, selection, scanned, work_stop, visit);
+                else scan_rows(sources, offsets, first, last, nullptr, scanned, work_stop, visit);
+            });
+        if (slices.empty()) return Crosstable{};
+        auto builder = std::move(slices.front());
+        for (std::size_t i = 1; i < slices.size(); ++i) builder.merge(std::move(slices[i]));
+        if (stop.stop_requested()) throw std::runtime_error("crosstable cancelled");
+        return builder.finish();
+    } catch (const TooManyPlayers&) {
+        Crosstable table;
+        table.too_many_players = true;
+        return table;
     } catch (const std::exception& error) {
         return std::unexpected(error.what());
     }
