@@ -35,7 +35,7 @@ private:
     bool confirmDiscardBoardEdits();
 
     WorkspaceViewModel& viewModel_;
-    std::array<std::unique_ptr<QMainWindow>, 5> windows_;
+    std::array<std::unique_ptr<QMainWindow>, 6> windows_;
     std::unique_ptr<titania::SettingsWindow> settings_;
 };
 

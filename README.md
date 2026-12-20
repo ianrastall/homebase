@@ -1,6 +1,6 @@
 # Homebase · Open Chess Database
 
-Homebase is a free, open-source desktop workspace for chess databases, game analysis, engine tournaments, and opening books. It opens the Databases window. Use **Window** or **Ctrl+1** through **Ctrl+5** to switch windows. Use **View** to reopen closed panels, or `--show-all-windows` to open the full workspace at startup.
+Homebase is a free, open-source desktop workspace for chess databases, game analysis, engine tournaments, opening books, and PGN files. It opens the Databases window. Use **Window** or **Ctrl+1** through **Ctrl+6** to switch windows. Use **View** to reopen closed panels, or `--show-all-windows` to open the full workspace at startup.
 
 ## Install and import
 
@@ -71,6 +71,18 @@ Running a probe uses local files. Downloads come from the Lichess mirror and mus
 Open **Window → Engine Tournaments** or press **Ctrl+4**. Add UCI executables and edit their names in the engine table. Set the time per side, increment per move, rounds per pairing, and concurrency. **Start Tournament** runs a round robin, with each pairing playing both colors each round. The installer includes fastchess, and the initial setup uses two instances of the bundled Stockfish.
 
 The Games table shows games as they start and finish. Standings show wins, draws, losses, and points. Each completed PGN imports automatically into Clipbase while the tournament runs. **Stop Tournament** stops the engines and preserves completed games. **Open Run Folder** shows `completed.pgn`, the original fastchess PGN, the event stream, and the process log. Use a Windows-compatible engine path if fastchess cannot launch an executable from its current location.
+
+## PGN Tools
+
+Open **Window → PGN Tools** or press **Ctrl+6** to filter, clean, split and join PGN files with pgn-extract. Homebase looks for `pgn-extract.exe` in its `tools` folder and on `PATH`. Otherwise use **Choose pgn-extract.exe** once. Version 26-05 is tested, and versions without the `--summary` option, such as 25-01, do not work. [pgn-extract](https://www.cs.kent.ac.uk/people/staff/djb/pgn-extract/)
+
+Add PGN files or `.ocdb` databases, set the options, and select **Write Output**. Several inputs are joined in the order of the list. The output is always a new file, or a new folder when you split by number of games or ECO code. **Import Output to Clipbase** opens a single output file in the Database window.
+
+- **Keep games** limits the output by player, event, ECO code, result, years, ratings and length. A game must match every field you fill in. Names match by substring, and capital and small letters must match. Games without a date or a rating do not match limits on them.
+- **Move games with repeated moves to a separate file** writes them to `<name>-same-moves.pgn`. pgn-extract compares only the moves, so the file can include short games between different players and games without moves. Check it before you delete it.
+- **Set ECO codes from the moves** needs `eco.pgn` in the same folder as `pgn-extract.exe`. It replaces the codes already in the games.
+
+pgn-extract leaves out games it cannot read, for example when a move is illegal. The result shows how many games were left out, and `<name>-report.txt` lists the problems with their line numbers. When you split, both extra files are in the output folder. Cancelling, a failure, or a full disk leaves no output.
 
 ## Normalize player names
 

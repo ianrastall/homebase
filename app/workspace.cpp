@@ -49,7 +49,8 @@ constexpr std::array windowInfo{
     WindowInfo{Window::Database, "database", QT_TRANSLATE_NOOP("Workspace", "Database")},
     WindowInfo{Window::Board, "board", QT_TRANSLATE_NOOP("Workspace", "Board")},
     WindowInfo{Window::EngineTournaments, "engineTournaments", QT_TRANSLATE_NOOP("Workspace", "Engine Tournaments")},
-    WindowInfo{Window::OpeningBooks, "openingBooks", QT_TRANSLATE_NOOP("Workspace", "Opening Books")}
+    WindowInfo{Window::OpeningBooks, "openingBooks", QT_TRANSLATE_NOOP("Workspace", "Opening Books")},
+    WindowInfo{Window::PgnTools, "pgnTools", QT_TRANSLATE_NOOP("Workspace", "PGN Tools")}
 };
 
 constexpr std::size_t index(Window kind)
@@ -400,6 +401,10 @@ bool ocdb::ui::Workspace::smokeTest()
                 qWarning() << "Tournament results are too narrow at the default restored window size:" << results->width();
                 return false;
             }
+        }
+        if (info.kind == Window::PgnTools && (!opened->findChild<QAction*>(QStringLiteral("runPgnExtract")) ||
+            !opened->findChild<QWidget*>(QStringLiteral("pgnExtractSources")) || !opened->findChild<QWidget*>(QStringLiteral("extractSplit")))) {
+            return false;
         }
         auto* viewMenu = opened->findChild<QMenu*>(QStringLiteral("dockViews"));
         if (!viewMenu || viewMenu->actions().isEmpty()) {

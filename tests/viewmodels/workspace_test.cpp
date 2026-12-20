@@ -35,7 +35,7 @@ TEST_CASE("Workspace forwards requests for each main window")
 {
     ocdb::WorkspaceViewModel viewModel;
     using Window = ocdb::WorkspaceViewModel::Window;
-    const std::vector expected{Window::Databases, Window::Database, Window::Board, Window::EngineTournaments, Window::OpeningBooks};
+    const std::vector expected{Window::Databases, Window::Database, Window::Board, Window::EngineTournaments, Window::OpeningBooks, Window::PgnTools};
     std::vector<Window> requests;
     QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::windowRequested, &viewModel,
         [&requests](Window window) { requests.push_back(window); });

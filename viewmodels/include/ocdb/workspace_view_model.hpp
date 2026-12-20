@@ -29,7 +29,7 @@ class WorkspaceViewModel final : public QObject {
     Q_PROPERTY(bool importing READ importing NOTIFY importingChanged)
 
 public:
-    enum class Window { Databases, Database, Board, EngineTournaments, OpeningBooks };
+    enum class Window { Databases, Database, Board, EngineTournaments, OpeningBooks, PgnTools };
     Q_ENUM(Window)
     enum class PgnTextEncoding { utf8, latin1, mixed_utf8_windows1252 };
     Q_ENUM(PgnTextEncoding)

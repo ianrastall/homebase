@@ -7,6 +7,7 @@
 #include "opening_tree_pane.hpp"
 #include "board_syzygy_pane.hpp"
 #include "chessboard_widget.hpp"
+#include "pgn_extract_pane.hpp"
 #include "tournament_panes.hpp"
 #include "catalog_pane.hpp"
 #include "game_preview_pane.hpp"
@@ -14,6 +15,7 @@
 #include <ocdb/game_preview_view_model.hpp>
 #include <ocdb/board_analysis_view_model.hpp>
 #include <ocdb/board_syzygy_view_model.hpp>
+#include <ocdb/pgn_extract_view_model.hpp>
 #include <ocdb/tournament_view_model.hpp>
 #include <ocdb/game_table_model.hpp>
 
@@ -759,6 +761,15 @@ void ocdb::ui::buildWindow(QMainWindow& window, WorkspaceViewModel::Window kind,
         manager->addDockWidget(ads::RightDockWidgetArea, dock(*manager, "bookTools", QObject::tr("Book Tools"), books.tools));
         break;
     }
+    case Window::PgnTools: {
+        auto* model = new PgnExtractViewModel(&window);
+        auto* commands = new QMenu(QObject::tr("&PGN"), &window);
+        commands->setObjectName(QStringLiteral("pgnExtractCommands"));
+        const auto panes = makePgnExtractPanes(*model, viewModel, *commands);
+        manager->setCentralWidget(dock(*manager, "pgnFiles", QObject::tr("Files"), panes.files));
+        manager->addDockWidget(ads::RightDockWidgetArea, dock(*manager, "pgnOptions", QObject::tr("Options"), panes.options));
+        break;
+    }
     }
     titania::styleDockManager(*manager);
 
@@ -812,5 +823,7 @@ void ocdb::ui::buildWindow(QMainWindow& window, WorkspaceViewModel::Window kind,
         refresh();
     } else if (kind == Window::EngineTournaments) {
         window.menuBar()->addMenu(window.findChild<QMenu*>(QStringLiteral("tournamentCommands")));
+    } else if (kind == Window::PgnTools) {
+        window.menuBar()->addMenu(window.findChild<QMenu*>(QStringLiteral("pgnExtractCommands")));
     }
 }

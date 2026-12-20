@@ -210,4 +210,32 @@ Reading the index from disk added about 8 ms per search at 228,707 games and 45 
 
 Debug and Release passed all six checks, and headless Release passed all three. `HomebaseSetup.exe` in the project root upgraded `D:\Homebase` to 0.13.0. With the Qt SDK off `PATH`, the installed CLI built and used an index for the Super Cuba database, the installed app passed its native smoke check, and it launched from Start.
 
-Phase 6 is complete. Phase 7 follows with the pgn-extract and Ordo integrations. The PGN source workspace described in `docs/architecture.md` has no phase yet.
+Phase 6 is complete.
+
+## 0.14.0 PGN Tools
+
+The PGN Tools window runs pgn-extract on PGN files and `.ocdb` databases. It filters by player, event, ECO code, result, years, ratings and length, cleans the games, and writes one file or splits them by number of games or ECO code. A single output file can be imported into Clipbase.
+
+Checks with pgn-extract 26-05 found these behaviors, which the integration handles:
+
+- It exits with code 0 after leaving out games it cannot read. The window states how many were left out, and the problems are saved as a report.
+- Its duplicate check compares only the moves. In the first 74,602 games of the TWIC collection, 527 of the 2,963 repeated games were between different players, and 362 of those had no moves. Repeated games go to a separate file and are never only deleted.
+- `Date <= "2005"` leaves out the games dated within 2005, and equal `--minmoves` and `--maxmoves` values ignore the maximum.
+- Names match by exact bytes, so text filters are written in UTF-8 and Windows-1252.
+- It notes every source path longer than the output line as a problem. The report leaves those notes out.
+
+Versions 24-11 and 25-01 have no `--summary` option and are refused with a message. Version 26-08 is the current release and has not been tested. pgn-extract is not in the installer.
+
+Single Release runs on the 16-thread Windows workstation, with the 3.2 GB `twic_collection.pgn` (3,634,723 games) on the same drive as the output:
+
+| Workload | Time | Games written |
+| --- | ---: | ---: |
+| Copy every game | 729 s | 3,634,508 |
+| Move repeated games to a separate file | 722 s | 3,570,613, and 63,895 repeated |
+| Keep one player's games | 160 s | 6,772 |
+
+The first two runs left out the same 215 unreadable games. The time is pgn-extract's own: on the first 60 MB it took 13.5 s from the command line and 13.6 s through Homebase, with byte-identical output. Setting ECO codes is much slower. The same 60 MB took 54 s with ECO codes and a split by ECO letter. The GUI thread was never blocked for more than 20 ms. Counting and checking the 3.3 GB output took about 6 s.
+
+Debug and Release passed all six checks, including the pgn-extract integration test with `OCDB_TEST_PGN_EXTRACT` set, and headless Release passed all three. `HomebaseSetup.exe` in the project root upgraded `D:\Homebase` to 0.14.0. The installed app passed its native smoke check with the Qt SDK off `PATH` and launched from Start.
+
+Phase 7 continues with the Ordo integration, notation views and crosstables. The PGN source workspace described in `docs/architecture.md` has no phase yet.
