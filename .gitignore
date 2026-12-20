@@ -1,3 +1,4 @@
 /build/
+/HomebaseSetup*.exe
 /CMakeUserPresets.json
 /.vs/

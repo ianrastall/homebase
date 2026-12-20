@@ -6,7 +6,9 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFileInfo>
+#include <QTimer>
 #include <fstream>
+#include <sstream>
 
 namespace {
 
@@ -94,15 +96,13 @@ void ocdb::WorkspaceViewModel::startImport(const QString& source, const QString&
             }
             QMetaObject::invokeMethod(this, [this, ok, message, stop, clipbase, imported, destination] {
                 if (ok && clipbase) {
-                    batches_.push_back({std::filesystem::path(destination.toStdWString()), imported});
-                    clipbaseGames_ += imported;
-                    emit clipbaseChanged(clipbaseGames_);
+                    appendClipbaseBatch(destination, imported);
                 }
                 importing_ = false;
                 emit importingChanged(false);
                 emit importFinished(ok, !ok && stop.stop_requested() ? tr("Import cancelled.") : message);
                 if (ok && clipbase) {
-                    refreshClipbaseAfterImport();
+                    showClipbase();
                 }
             }, Qt::QueuedConnection);
         });
@@ -111,6 +111,71 @@ void ocdb::WorkspaceViewModel::startImport(const QString& source, const QString&
         emit importingChanged(true);
     } catch (const std::exception& error) {
         emit importFinished(false, QString::fromUtf8(error.what()));
+    }
+}
+
+void ocdb::WorkspaceViewModel::appendClipbaseBatch(const QString& destination, quint64 games)
+{
+    batches_.push_back({std::filesystem::path(destination.toStdWString()), games});
+    clipbaseGames_ += games;
+    emit clipbaseChanged(clipbaseGames_);
+}
+
+void ocdb::WorkspaceViewModel::queueTournamentGames(const QString& run, const QByteArray& pgn, int games)
+{
+    if (pgn.isEmpty() || games <= 0) return;
+    if (!tournamentPgn_.empty() && tournamentPgn_.back().run == run) {
+        tournamentPgn_.back().text += pgn;
+        tournamentPgn_.back().games += games;
+    } else tournamentPgn_.push_back({run, pgn, games});
+    if (tournamentImportScheduled_) return;
+    tournamentImportScheduled_ = true;
+    QTimer::singleShot(240, this, [this] {
+        tournamentImportScheduled_ = false;
+        importTournamentGames();
+    });
+}
+
+void ocdb::WorkspaceViewModel::importTournamentGames()
+{
+    if (importing_ || tournamentImportScheduled_ || tournamentPgn_.empty()) return;
+    auto pending = std::move(tournamentPgn_.front());
+    tournamentPgn_.pop_front();
+    const auto run = pending.run;
+    if (!clipbase_.isValid()) {
+        emit tournamentGamesImported(run, 0, tr("Could not create the session Clipbase folder."));
+        return;
+    }
+    const auto destination = clipbase_.filePath(QStringLiteral("batch-%1.ocdb").arg(batches_.size()));
+    try {
+        importWorker_ = std::jthread([this, pending = std::move(pending), destination](std::stop_token stop) {
+            QString error;
+            quint64 count = 0;
+            try {
+                std::istringstream stream(pending.text.toStdString());
+                const auto result = chesscore::import_pgn(stream, std::filesystem::path(destination.toStdWString()),
+                    chesscore::PgnEncoding::utf8, stop);
+                if (result) count = *result;
+                else error = QString::fromUtf8(result.error());
+            } catch (const std::exception& problem) {
+                error = QString::fromUtf8(problem.what());
+            }
+            QMetaObject::invokeMethod(this, [this, run = pending.run, error, count, destination] {
+                if (error.isEmpty()) appendClipbaseBatch(destination, count);
+                importing_ = false;
+                emit importingChanged(false);
+                emit importFinished(error.isEmpty(), error.isEmpty()
+                    ? tr("Imported %1 tournament games into Clipbase.").arg(count) : error);
+                emit tournamentGamesImported(run, static_cast<int>(count), error);
+                if (error.isEmpty()) refreshTournamentClipbase();
+            }, Qt::QueuedConnection);
+        });
+        importing_ = true;
+        emit jobStarted(tr("Importing completed tournament games…"));
+        emit importingChanged(true);
+    } catch (const std::exception& error) {
+        emit tournamentGamesImported(run, 0, QString::fromUtf8(error.what()));
+        QTimer::singleShot(0, this, &WorkspaceViewModel::importTournamentGames);
     }
 }
 
@@ -136,18 +201,21 @@ void ocdb::WorkspaceViewModel::writeClipbase(const QString& destination, bool as
     try {
         importWorker_ = std::jthread([this, sources = std::move(sources), destination, asPgn](std::stop_token stop) {
             bool ok = false;
+            quint64 written = 0;
             QString message;
             try {
                 const std::filesystem::path target(destination.toStdWString());
                 const auto result = asPgn ? chesscore::export_databases(sources, target, stop) : chesscore::save_databases(sources, target, stop);
                 ok = result.has_value();
+                written = result.value_or(0);
                 message = result ? tr("Wrote %1 games to %2.").arg(*result).arg(destination) : QString::fromUtf8(result.error());
             } catch (const std::exception& error) {
                 message = QString::fromUtf8(error.what());
             }
-            QMetaObject::invokeMethod(this, [this, ok, message, stop] {
+            QMetaObject::invokeMethod(this, [this, ok, written, message, stop, destination, asPgn] {
                 importing_ = false;
                 emit importingChanged(false);
+                if (ok && !asPgn) emit databaseReady(destination, written);
                 emit clipbaseOutputFinished(ok, !ok && stop.stop_requested() ? tr("Operation cancelled.") : message);
             }, Qt::QueuedConnection);
         });

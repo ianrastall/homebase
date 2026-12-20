@@ -9,7 +9,7 @@ Homebase brings the database, Board, and engine tournament workflows into one of
 | `chesscore` | Standard library and chess-library | Chess rules, game tree, PGN, binary database, indexes, search, UCI parsing, and cancellable work |
 | `chesscore_c` | `chesscore` | Versioned C ABI for consumers outside this repository |
 | `cli` | `chesscore` | `ocdb-cli` for headless database operations and benchmarks |
-| `services` | `chesscore`, Qt Core | External process jobs and user-initiated Syzygy downloads |
+| `services` | `chesscore`, Qt Core, Qt Network | External process jobs and user-initiated Syzygy downloads |
 | `viewmodels` | `chesscore`, Qt Core and Gui | QObject state and commands, item models, and undo |
 | `app` | `viewmodels`, `services`, `titania::ui_docking`, Qt Widgets and Svg | Five independent top-level dark desktop windows |
 
@@ -20,13 +20,13 @@ The supported desktop platform is Windows 10 version 1809 or later and Windows 1
 ## Workspace
 
 - **Databases** is the session entry point for locations, Clipbase, and running jobs.
-- **Database** shows saved `.ocdb` folders and Clipbase. The games list reads bounded pages, supports configurable columns, and filters by player, event, and year. Sorting applies to all current results.
+- **Database** shows saved `.ocdb` folders and Clipbase. The Games tab reads bounded pages, supports configurable columns, and filters by player, event, and year. Sorting applies to all current results. The Players and Tournaments tabs compute summaries on demand and open the exact games for a selected player or tournament edition. The Game Preview dock replays the selected game's main line.
 - **Clipbase** is the temporary binary database workspace. Imported batches retain source order. Save combines batches into a new database without replaying moves. Export produces PGN from all current batches.
-- **Board** will show one game with docked notation, annotation, engine analysis, and opening reference panels.
-- **Engine Tournaments** will run fastchess as a child process. Its events drive the live view and completed PGNs feed the ordinary importer. Selected tournament games use the same Board window. Ordo rates the stored results.
+- **Board** opens the complete move tree with inline notation for the selected line. Continuation choices appear at each fork. Legal drops follow recorded moves or add moves to the tree. The Game and Annotations menus edit variations, comments and NAGs. Undo, redo and the saved-state indicator use a `QUndoStack`. Save updates the opened game on a worker. The Opening Tree tab summarizes the moves played from the Board position in the active database or Clipbase and opens the matching games. The Survey tab looks up the selected standard-chess position in a Polyglot book and exports PGN surveys through the Opening Books service.
+- **Engine Tournaments** runs bundled fastchess as a child process. The setup defines participants, paired round-robin rounds, clocks and concurrency. Structured events drive live games and standings. Completed PGN records are copied to the run archive and queued for background import into Clipbase.
 - **Opening Books** looks up standard Polyglot positions by key and traverses book moves for PGN survey export. Services run Polyglot's `make-book` command through `QProcess` and publish the result only when the tool succeeds.
 
-Navigation opens one shell of each type. Saved databases and Board windows will become keyed to the open database and game as their data workflows arrive. The theme, accent, Settings window, About and dock styling come from `titania-ui` and are application-wide. Settings live under `HKCU\Software\Titania\Homebase`; the first 0.4.0 start copies them from the 0.3.0 location, `HKCU\Software\Homebase\Homebase`, which stays in place.
+Navigation opens one maximized shell of each type with a native title bar and a status bar. F11 toggles fullscreen. Saved databases and Board windows will become keyed to the open database and game as their data workflows arrive. The theme, accent, Settings window, About and dock styling come from `titania-ui` and are application-wide. Settings live under `HKCU\Software\Titania\Homebase`. The first 0.4.0 start copies them from the 0.3.0 location, `HKCU\Software\Homebase\Homebase`.
 
 ## Storage and engines
 
@@ -34,9 +34,23 @@ An `.ocdb` database will contain memory-mapped indexes and append-only game and 
 
 The importer reads PGN in 1 MiB blocks and cuts it at game boundaries into batches of 256 games or about 2 MiB. A light scanner tracks comments, tag values, escape lines, variation depth, and result tokens to find where each game begins, as the full tokenizer would. Worker threads tokenize each batch to retain NAGs, line comments, and result markers, and the pinned chess-library handles SAN and legal move replay. Batches are serialized in source order, and progress reports committed batches and their input byte positions. Move records are two-byte little-endian words with explicit source, destination, and promotion or castling fields. Separate codes represent comments, variations, and ChessBase-style analysis null moves. En passant uses the replayed position. The index stores 64-bit body offsets and lengths, and the header stores a prototype version, game count, and body file size. Import writes a sibling `.importing` directory and publishes it after all files close successfully. Export restores chess content in normalized PGN form. Workers format batches of games into memory, and the writer emits them in database order.
 
-The games list reads version 1 databases directly. On Windows, filter and sort jobs map the index and game bodies and scan slices in parallel. Filtering retains matching ingestion ordinals. Sorting merges slice dictionaries and groups the selected games by distinct column value. The view model retains the selection and order and reads only the requested page. Reversing the sort reuses the order and preserves ingestion order within ties. The table shows stored header values and derives main-line ply counts and Chess960 starting numbers when it has the required data.
+The games list reads version 1 databases directly. On Windows, filter, sort, and summary jobs map the index and game bodies and scan slices in parallel. Filtering retains matching ingestion ordinals. Sorting merges slice dictionaries and groups the selected games by distinct column value. The view model retains the selection and order and reads only the requested page. Reversing the sort reuses the order and preserves ingestion order within ties. The table shows stored header values and derives main-line ply counts and Chess960 starting numbers when it has the required data.
 
-Stockfish, fastchess, pgn-extract, and Ordo will run separately from the application. The shared local Syzygy directory will serve Board analysis and engine tournaments. The downloader will use background jobs with progress, cancellation, and verified completion. The Titania snapshot and its binary bundle are tracked separately from the desktop scaffold.
+Summary scans are lazy and shared by Players and Tournaments for the current source. Players use the recorded player name as their identity. Tournaments use the event, site, and edition, with the game year as a fallback for a missing `EventDate`. Round counts combine labels such as `2.10` and `2.11` under round 2. Games pages retain source references so the preview loads the selected record after any sort or filter. Preview replay is capped at 1,024 plies and retains positions for navigation. Storage stays on format version 1.
+
+Position search replays main lines in parallel and compares the complete position, so transpositions match and castling rights, en passant and side to move count. A game stops replaying once it has fewer pieces, pawns or home-rank pawns than the target, which keeps opening searches short. `PositionIndex` is a session snapshot that holds a 512-bit signature of each game's positions and skips games that cannot match. Every candidate is still replayed, so a signature collision costs time and never a wrong result. The index is limited to 256 MB, or 4,194,304 games. Larger sources search without it. Nothing is written to disk. The Opening Tree builds the index on a worker at first use, keeps up to eight recent results, and discards both when the source changes or an edited game is saved.
+
+Player names change only through an explicit normalization job. A UTF-8 TSV stores the recorded alias and its family, given, particle and suffix fields. The CLI can pack aliases and their canonical PGN spellings into a versioned binary lookup file. Normalization streams a new database by replacing only mapped White and Black tags and copying the remaining record bytes.
+
+Stockfish runs in a separate process on a worker. The Board publishes live UCI lines at most about 14 times per second and rejects updates from earlier positions. Full-game analysis searches every position on the main line and evaluates a played move at the same depth when it differs from the best move. The job applies its results as one undo command and saves the game through the Board’s normal save path. Cancelled analysis leaves the game untouched.
+
+Fastchess runs off the GUI thread in a process group that contains its engine children. Its versioned event stream supplies state and results. Only complete, result-bearing PGN records enter Clipbase, and the run folder remains available after a stop or import failure. The planned pgn-extract and Ordo integrations also run as separate processes.
+
+The Board lists legal moves from the chess core and evaluates them with the local Fathom probe. The Board schedules probes on a latest-position worker and caches Fathom’s mapped files until the folder changes or refreshes. Root DTZ data accounts for the position clock. A zeroing move can use the successor’s WDL data alone. The downloader streams one file at a time over HTTPS into a staged file and publishes it after the catalog’s size and SHA-256 match. Folder refresh and deletion run off the UI thread and reopen the probe after changing files.
+
+### Board saves
+
+Legacy databases open directly. Each edited game is stored as a complete native record in `edits/<ordinal>.bin` inside the database. A save takes a per-game lock, checks that the current record matches the one loaded by the editor, flushes a staged replacement and atomically publishes it. Readers use the published edit when present. Copies, normalization and PGN exports consume the current records. Save conflicts leave the editor dirty and preserve the version already on disk.
 
 ## Build phases
 
@@ -48,3 +62,22 @@ Stockfish, fastchess, pgn-extract, and Ordo will run separately from the applica
 6. **Positions** — position index, exact search, opening tree, cached statistics.
 7. **Tools and views** — pgn-extract and Ordo integrations, notation views, and crosstables.
 8. **Hardening** — integrity checks, compaction, crash recovery, and installer upgrades.
+
+## PGN source editing
+
+Decided 9 December 2026: editing PGN files as text belongs in Homebase. The planned standalone PGN editor (Jupiter Edit's EditPGN, later JupiterPGN) will not be built; the other Jupiter editors are planned in `D:\titania\jupiter-shared\docs\plan.md`.
+
+Homebase will gain a PGN source workspace for files that are edited where they are rather than imported:
+
+- Open a PGN file of any size, including tournament files over 10 GB. The file is memory-mapped and indexed in the background (game starts and the main tags), the game list fills while the scan runs, and a game opens as source with PGN highlighting.
+- The Board follows the game being edited. A move played on the board, a comment, a NAG or a tag change becomes a source edit; text that does not parse marks the board out of date instead of guessing.
+- Tag changes across many games, and saving by rewriting the whole file to a temporary sibling with progress and cancel, leaving the original intact until the rewrite succeeds.
+- The planned tools act on the open file as well as on databases: pgn-extract to clean, split and filter, Stockfish to annotate as comments and variations, Ordo to rate the file's results.
+
+Sources to reuse:
+
+- `D:\jupiter\edit\core\pgn` (Rust): the memory-mapped game index (about 50 bytes a game), tokens, replay and lossless saving, with tests.
+- The Jupiter first-workflows plan for EditPGN (`D:\jupiter\_planning\edit-family_first-workflows.md`) for the workflow and its exclusions.
+- `jupiter-shared`, once built: the document session (undo, encodings, safe saving) and the Scintilla source editor.
+
+To decide before this work starts: whether `core\pgn` is linked as Rust (stack §1.1) or its behaviour moves into `chesscore`, and which chess rules library Homebase keeps, its pinned chess-library or the Rust `titania-chess` that Jupiter Edit vendored. The workspace is not yet placed among the build phases above.

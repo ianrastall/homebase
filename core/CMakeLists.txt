@@ -1,5 +1,12 @@
-add_library(chesscore STATIC src/version.cpp src/db/database.cpp src/pgn/pgn.cpp src/game/game.cpp
-    src/game/game_columns.cpp src/book/polyglot.cpp)
+add_library(chesscore STATIC src/version.cpp src/db/database.cpp src/db/catalog_builder.cpp src/db/player_names.cpp src/pgn/pgn.cpp src/game/game.cpp
+    src/game/game_columns.cpp src/game/game_editor.cpp src/game/uci.cpp src/game/syzygy.cpp src/book/polyglot.cpp)
+add_library(fathom STATIC third_party/fathom/tbprobe.c)
+set_source_files_properties(third_party/fathom/tbprobe.c PROPERTIES LANGUAGE CXX)
+target_include_directories(fathom SYSTEM PUBLIC third_party/fathom)
+target_compile_options(fathom PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/Zc:__cplusplus>)
+set_target_properties(fathom PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_definitions(fathom PRIVATE TB_NO_THREADS)
+target_link_libraries(chesscore PRIVATE fathom)
 target_include_directories(chesscore PUBLIC include)
 target_include_directories(chesscore PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}")
 target_include_directories(chesscore SYSTEM PRIVATE third_party)

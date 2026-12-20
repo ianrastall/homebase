@@ -123,7 +123,8 @@ void Replay::apply(chess::Move move)
     if (move == chess::Move::NULL_MOVE) {
         board_.makeNullMove();
     } else {
-        board_.makeMove(move);
+        // Keep only legally capturable en passant targets, as when loading a FEN.
+        board_.makeMove<true>(move);
     }
     preceding_ = move;
 }

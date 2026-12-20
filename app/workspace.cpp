@@ -2,21 +2,35 @@
 
 #include "windows.hpp"
 
+#include <ocdb/game_preview_view_model.hpp>
+#include <ocdb/board_analysis_view_model.hpp>
 #include <ocdb/tool_locations.hpp>
 
 #include <titania/application.hpp>
 #include <titania/icons.hpp>
 #include <titania/settings_window.hpp>
 
+#include <DockManager.h>
+#include <DockWidget.h>
+
 #include <QAction>
 #include <QApplication>
+#include <QDebug>
 #include <QDesktopServices>
 #include <QFileDialog>
+#include <QEventLoop>
+#include <QTimer>
+#include <QFileInfo>
 #include <QInputDialog>
 #include <QKeySequence>
 #include <QMainWindow>
 #include <QMenuBar>
+#include <QMessageBox>
 #include <QPushButton>
+#include <QSettings>
+#include <QStatusBar>
+#include <QTextBrowser>
+#include <QTabWidget>
 #include <QTableView>
 #include <QUrl>
 
@@ -54,6 +68,9 @@ ocdb::ui::Workspace::Workspace(WorkspaceViewModel& viewModel)
     : viewModel_(viewModel)
 {
     connect(&viewModel_, &WorkspaceViewModel::windowRequested, this, &Workspace::showWindow);
+    connect(&viewModel_, &WorkspaceViewModel::boardReplacementRequested, this, [this] {
+        viewModel_.resolveBoardReplacement(confirmDiscardBoardEdits());
+    });
 }
 
 ocdb::ui::Workspace::~Workspace() = default;
@@ -67,7 +84,42 @@ void ocdb::ui::Workspace::addFileCommands(QMenu& file)
     connect(settings, &QAction::triggered, this, &Workspace::showSettings);
     file.addSeparator();
     auto* exit = file.addAction(tr("E&xit"));
-    connect(exit, &QAction::triggered, qApp, &QApplication::closeAllWindows);
+    connect(exit, &QAction::triggered, this, [this] {
+        if (!confirmDiscardBoardEdits()) return;
+        if (viewModel_.boardGame().modified()) viewModel_.boardGame().clear();
+        QApplication::closeAllWindows();
+    });
+}
+
+bool ocdb::ui::Workspace::confirmDiscardBoardEdits()
+{
+    auto* board = windows_.at(index(Window::Board)).get();
+    auto& game = viewModel_.boardGame();
+    if (game.saving()) {
+        board->statusBar()->showMessage(tr("Saving game…"));
+        return false;
+    }
+    if (!game.modified()) return true;
+    QMessageBox decision(QMessageBox::Question, tr("Discard unsaved game edits?"),
+        tr("You can save your changes from the Board if you keep editing."), QMessageBox::NoButton, board);
+    auto* discard = decision.addButton(tr("Discard Changes"), QMessageBox::DestructiveRole);
+    auto* cancel = decision.addButton(QMessageBox::Cancel);
+    decision.setDefaultButton(cancel);
+    decision.exec();
+    return decision.clickedButton() == discard;
+}
+
+bool ocdb::ui::Workspace::eventFilter(QObject* target, QEvent* event)
+{
+    if (event->type() == QEvent::Close && target == windows_.at(index(Window::Board)).get()) {
+        if (!confirmDiscardBoardEdits()) {
+            event->ignore();
+            return true;
+        }
+        if (viewModel_.boardGame().modified()) viewModel_.boardGame().clear();
+        if (auto* analysis = target->findChild<BoardAnalysisViewModel*>()) analysis->cancel();
+    }
+    return QObject::eventFilter(target, event);
 }
 
 void ocdb::ui::Workspace::showSettings()
@@ -84,10 +136,11 @@ void ocdb::ui::Workspace::showWindow(Window kind)
     if (!window) {
         window = createWindow(kind);
     }
-    if (window->isMinimized()) {
+    if (!window->isVisible()) {
+        window->showMaximized();
+    } else if (window->isMinimized()) {
         window->setWindowState(window->windowState() & ~Qt::WindowMinimized);
     }
-    window->show();
     window->raise();
     window->activateWindow();
 }
@@ -99,8 +152,16 @@ std::unique_ptr<QMainWindow> ocdb::ui::Workspace::createWindow(Window kind)
     window->setObjectName(QString::fromLatin1(info.name));
     window->setWindowTitle(tr("%1 — Homebase").arg(title(info)));
     window->resize(1024, 680);
+    auto* status = window->statusBar();
+    status->setSizeGripEnabled(false);
     if (kind == Window::Databases || kind == Window::Database) {
         addImportMenu(*window);
+        connect(&viewModel_, &WorkspaceViewModel::jobStarted, status, [status](const QString& message) {
+            status->showMessage(message);
+        });
+        const auto showResult = [status](bool, const QString& message) { status->showMessage(message, 6000); };
+        connect(&viewModel_, &WorkspaceViewModel::importFinished, status, showResult);
+        connect(&viewModel_, &WorkspaceViewModel::clipbaseOutputFinished, status, showResult);
     } else {
         addFileCommands(*window->menuBar()->addMenu(tr("&File")));
     }
@@ -109,6 +170,23 @@ std::unique_ptr<QMainWindow> ocdb::ui::Workspace::createWindow(Window kind)
             [parent = window.get()](const QString& name) { parent->setWindowTitle(tr("%1 — Homebase").arg(name)); });
     }
     buildWindow(*window, kind, viewModel_);
+    if (kind == Window::Board) window->installEventFilter(this);
+    if (auto* view = window->findChild<QMenu*>(QStringLiteral("dockViews"))) {
+        view->addSeparator();
+        auto* fullScreen = view->addAction(tr("Full Screen"));
+        fullScreen->setObjectName(QStringLiteral("fullScreen"));
+        fullScreen->setShortcut(QKeySequence(Qt::Key_F11));
+        connect(fullScreen, &QAction::triggered, window.get(), [parent = window.get(), wasMaximized = false]() mutable {
+            if (!parent->isFullScreen()) {
+                wasMaximized = parent->isMaximized();
+                parent->showFullScreen();
+            } else {
+                // Restore the native frame before maximizing it on Windows.
+                parent->showNormal();
+                if (wasMaximized) parent->showMaximized();
+            }
+        });
+    }
 
     auto* windowMenu = window->menuBar()->addMenu(tr("&Window"));
     for (const auto& entry : windowInfo) {
@@ -116,6 +194,12 @@ std::unique_ptr<QMainWindow> ocdb::ui::Workspace::createWindow(Window kind)
         action->setObjectName(QStringLiteral("open_") + QString::fromLatin1(entry.name));
         action->setShortcut(QKeySequence(QStringLiteral("Ctrl+%1").arg(index(entry.kind) + 1)));
         connect(action, &QAction::triggered, &viewModel_, [this, target = entry.kind] { viewModel_.openWindow(target); });
+    }
+    if (kind == Window::Database) {
+        auto* tools = window->menuBar()->addMenu(tr("&Tools"));
+        tools->addAction(window->findChild<QAction*>(QStringLiteral("normalizePlayerNames")));
+        tools->addAction(window->findChild<QAction*>(QStringLiteral("normalizeWithCustomList")));
+        tools->addAction(window->findChild<QAction*>(QStringLiteral("exportPlayerNames")));
     }
 
     auto* helpMenu = window->menuBar()->addMenu(tr("&Help"));
@@ -135,6 +219,7 @@ void ocdb::ui::Workspace::addImportMenu(QMainWindow& window)
 {
     auto* fileMenu = window.menuBar()->addMenu(tr("&File"));
     auto* open = fileMenu->addAction(tr("&Open Database…"));
+    open->setObjectName(QStringLiteral("openDatabase"));
     open->setShortcut(QKeySequence::Open);
     auto* clipbase = fileMenu->addAction(tr("Show &Clipbase"));
     fileMenu->addSeparator();
@@ -143,11 +228,18 @@ void ocdb::ui::Workspace::addImportMenu(QMainWindow& window)
     auto* importEncoded = fileMenu->addAction(tr("Import PGN with &Encoding…"));
     auto* save = fileMenu->addAction(tr("&Save Clipbase as Database…"));
     auto* exportPgn = fileMenu->addAction(tr("&Export Clipbase as PGN…"));
+    if (window.objectName() == QStringLiteral("databases")) {
+        fileMenu->addSeparator();
+        fileMenu->addAction(tr("Remove from List"))->setObjectName(QStringLiteral("forgetDatabase"));
+        fileMenu->addAction(tr("Delete Database…"))->setObjectName(QStringLiteral("deleteDatabase"));
+    }
     addFileCommands(*fileMenu);
     using Encoding = WorkspaceViewModel::PgnTextEncoding;
 
     connect(open, &QAction::triggered, &window, [this, parent = &window] {
-        const auto directory = QFileDialog::getExistingDirectory(parent, tr("Open Homebase Database Folder (.ocdb)"));
+        const auto recent = QSettings().value(QStringLiteral("databases/recent")).toStringList();
+        const auto start = recent.isEmpty() ? QString{} : QFileInfo(recent.front()).absolutePath();
+        const auto directory = QFileDialog::getExistingDirectory(parent, tr("Open Homebase Database Folder (.ocdb)"), start);
         if (!directory.isEmpty()) {
             viewModel_.openGameDatabase(directory);
         }
@@ -211,7 +303,7 @@ bool ocdb::ui::Workspace::smokeTest()
 {
     auto* databases = windows_.at(index(Window::Databases)).get();
     if (!databases || !databases->isVisible() || !databases->centralWidget() ||
-        !databases->findChild<QAction*>(QStringLiteral("importPgn"))) {
+        !databases->findChild<QAction*>(QStringLiteral("importPgn")) || !databases->findChild<QAction*>(QStringLiteral("openDatabase"))) {
         return false;
     }
     for (const auto& info : windowInfo) {
@@ -221,13 +313,91 @@ bool ocdb::ui::Workspace::smokeTest()
         }
         action->trigger();
         auto* opened = windows_.at(index(info.kind)).get();
-        if (!opened || !opened->isWindow() || !opened->isVisible() || !opened->centralWidget()) {
+        if (!opened || !opened->isWindow() || !opened->isVisible() || !opened->isMaximized() || opened->isFullScreen() ||
+            !opened->centralWidget() || !opened->statusBar()->isVisible()) {
+            qWarning() << "Workspace window failed its startup check:" << title(info)
+                << (opened ? opened->windowState() : Qt::WindowStates{});
             return false;
         }
         if (info.kind == Window::Database) {
             auto* table = opened->findChild<QTableView*>(QStringLiteral("gameTable"));
             auto* columns = opened->findChild<QPushButton*>(QStringLiteral("gameColumns"));
-            if (!table || table->model()->columnCount() < 40 || !columns || !columns->menu()) {
+            auto* tabs = opened->findChild<QTabWidget*>(QStringLiteral("databaseTabs"));
+            if (!table || table->model()->columnCount() < 40 || !columns || !columns->menu() || !tabs || tabs->count() != 3 ||
+                !opened->findChild<QTableView*>(QStringLiteral("playersTable")) ||
+                !opened->findChild<QTableView*>(QStringLiteral("tournamentsTable")) ||
+                !opened->findChild<QWidget*>(QStringLiteral("previewChessBoard"))) {
+                return false;
+            }
+        }
+        if (info.kind == Window::Board) {
+            auto* fullScreen = opened->findChild<QAction*>(QStringLiteral("fullScreen"));
+            auto* manager = qobject_cast<ads::CDockManager*>(opened->centralWidget());
+            auto* annotations = manager ? manager->findDockWidget(QStringLiteral("annotations")) : nullptr;
+            auto* analysis = manager ? manager->findDockWidget(QStringLiteral("analysis")) : nullptr;
+            auto* syzygy = manager ? manager->findDockWidget(QStringLiteral("syzygy")) : nullptr;
+            if (!fullScreen || !opened->findChild<QTextBrowser*>(QStringLiteral("previewMoves")) ||
+                !opened->findChild<QAction*>(QStringLiteral("saveBoardGame")) ||
+                !annotations || !annotations->findChild<QWidget*>(QStringLiteral("boardAnnotations")) ||
+                !analysis || !analysis->findChild<QWidget*>(QStringLiteral("stockfishAnalysis")) ||
+                !syzygy || !syzygy->findChild<QTableView*>(QStringLiteral("syzygyMoves")) ||
+                !opened->findChild<QAction*>(QStringLiteral("manageSyzygyFiles")) ||
+                !opened->findChild<QWidget*>(QStringLiteral("boardEvaluationBar")) ||
+                !opened->findChild<QWidget*>(QStringLiteral("boardExplorer")) ||
+                !opened->findChild<QTableView*>(QStringLiteral("openingTreeMoves")) ||
+                !opened->findChild<QWidget*>(QStringLiteral("boardSurvey"))) {
+                qWarning() << "Board is missing a required dock pane or control.";
+                return false;
+            }
+            auto* tree = opened->findChild<QTableView*>(QStringLiteral("openingTreeMoves"));
+            auto* showTree = opened->findChild<QAction*>(QStringLiteral("showOpeningTree"));
+            auto* play = opened->findChild<QAction*>(QStringLiteral("playTreeMove"));
+            auto* matches = opened->findChild<QAction*>(QStringLiteral("showPositionGames"));
+            auto* games = windows_.at(index(Window::Database))->findChild<QTableView*>(QStringLiteral("gameTable"));
+            if (!showTree || !play || !matches || !games) return false;
+            const auto waitFor = [](auto ready) {
+                QEventLoop loop;
+                QTimer poll;
+                connect(&poll, &QTimer::timeout, &loop, [&] { if (ready()) loop.quit(); });
+                poll.start(10);
+                QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+                if (!ready()) loop.exec();
+                return ready();
+            };
+            viewModel_.queueTournamentGames(QStringLiteral("smoke"),
+                "[White \"A\"]\n1.e4 e5 1-0\n\n[White \"B\"]\n1.e4 c5 *\n\n[White \"C\"]\n1.d4 *\n", 3);
+            viewModel_.showClipbase();
+            if (!waitFor([&] { return games->model()->rowCount() == 3; })) return false;
+            viewModel_.openGameOnBoard(0);
+            showTree->trigger();
+            if (!waitFor([&] { return tree->isVisible() && tree->model()->rowCount() == 2; })) return false;
+            tree->setCurrentIndex(tree->model()->index(0, 0));
+            if (!play->isEnabled() || tree->currentIndex().data().toString() != QStringLiteral("e4")) return false;
+            play->trigger();
+            if (!waitFor([&] { return matches->isEnabled() && viewModel_.boardGame().ply() == 1; })) return false;
+            matches->trigger();
+            if (!waitFor([&] { return games->model()->rowCount() == 2; })) return false;
+            action->trigger();
+            fullScreen->trigger();
+            if (!opened->isFullScreen()) {
+                qWarning() << "Board failed to enter fullscreen:" << opened->windowState();
+                return false;
+            }
+            fullScreen->trigger();
+            if (opened->isFullScreen() || !opened->isMaximized()) {
+                qWarning() << "Board failed to restore its maximized window:" << opened->windowState();
+                return false;
+            }
+        }
+        if (info.kind == Window::EngineTournaments) {
+            auto* results = opened->findChild<QTableView*>(QStringLiteral("tournamentResults"));
+            if (!opened->findChild<QAction*>(QStringLiteral("startTournament")) || !results ||
+                !opened->findChild<QTableView*>(QStringLiteral("tournamentStandings"))) return false;
+            opened->showNormal();
+            opened->resize(1024, 680);
+            QApplication::processEvents();
+            if (results->width() < 285) {
+                qWarning() << "Tournament results are too narrow at the default restored window size:" << results->width();
                 return false;
             }
         }

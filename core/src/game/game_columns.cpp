@@ -188,6 +188,34 @@ TagView read_tag(std::string_view& body)
     return {name, take(body, valueSize)};
 }
 
+unsigned positive_number(std::string_view text, unsigned maximum)
+{
+    if (text.empty()) return 0;
+    unsigned value = 0;
+    const auto end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, value);
+    return parsed.ec == std::errc{} && parsed.ptr == end && value <= maximum ? value : 0;
+}
+
+std::uint32_t catalog_date(std::string_view text)
+{
+    if (text.size() < 4 || (text.size() > 4 && text[4] != '.')) return 0;
+    const auto year = positive_number(text.substr(0, 4), 9999);
+    if (year == 0) return 0;
+    const auto month = text.size() >= 7 ? positive_number(text.substr(5, 2), 12) : 0;
+    const auto day = month && text.size() == 10 && text[7] == '.' ? positive_number(text.substr(8, 2), 31) : 0;
+    return year * 10000 + month * 100 + day;
+}
+
+std::string_view catalog_round(std::string_view text)
+{
+    if (!known(text)) return {};
+    const auto prefix = text.substr(0, text.find('.'));
+    if (prefix.empty() || prefix.find_first_not_of("0123456789") != std::string_view::npos) return text;
+    const auto significant = prefix.find_first_not_of('0');
+    return prefix.substr(significant == std::string_view::npos ? prefix.size() - 1 : significant);
+}
+
 }
 
 std::uint32_t HeaderProjection::read_prefix(std::string_view& body)
@@ -210,6 +238,31 @@ void HeaderProjection::reset(std::string_view body)
         tags_.push_back(read_tag(body));
     }
     moves_ = body;
+}
+
+CatalogHeaders HeaderProjection::catalog_headers(std::string_view body)
+{
+    const auto count = read_prefix(body);
+    std::string_view white, black, event, site, round, date, event_date, white_elo, black_elo;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const auto [name, value] = read_tag(body);
+        const auto once = [value](std::string_view& field) { if (!field.data()) field = value; };
+        if (name == "White") once(white);
+        else if (name == "Black") once(black);
+        else if (name == "Event") once(event);
+        else if (name == "Site") once(site);
+        else if (name == "Round") once(round);
+        else if (name == "Date") once(date);
+        else if (name == "EventDate") once(event_date);
+        else if (name == "WhiteElo") once(white_elo);
+        else if (name == "BlackElo") once(black_elo);
+    }
+    const auto text = [](std::string_view field) { return known(field) ? field : std::string_view{}; };
+    const auto played = catalog_date(date);
+    const auto started = catalog_date(event_date);
+    return {text(white), text(black), text(event), text(site), catalog_round(round), result_,
+        static_cast<std::uint16_t>(positive_number(white_elo, 9999)), static_cast<std::uint16_t>(positive_number(black_elo, 9999)),
+        played, started ? started : played / 10000 * 10000};
 }
 
 std::string_view HeaderProjection::sort_value(std::string_view body, std::string_view column, std::string& derived)

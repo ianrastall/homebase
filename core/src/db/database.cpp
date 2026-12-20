@@ -1,13 +1,21 @@
 #include <chesscore/database.hpp>
+#include <chesscore/game_catalog.hpp>
+#include <chesscore/game_preview.hpp>
+#include <chesscore/opening_tree.hpp>
 #include <chesscore/game_table.hpp>
 
+#include "catalog_builder.hpp"
+#include "game_record.hpp"
+#include "game/board_position.hpp"
 #include "game/game_columns.hpp"
+#include "player_names.hpp"
 #include "pgn/pgn.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <charconv>
 #include <concepts>
 #include <deque>
 #include <exception>
@@ -23,12 +31,17 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 #endif
 
 namespace chesscore {
@@ -128,6 +141,7 @@ public:
 
     [[nodiscard]] std::string text() { return std::string(read(integer<std::uint32_t>())); }
     [[nodiscard]] bool empty() const noexcept { return data_.empty(); }
+    [[nodiscard]] std::string_view remaining() const noexcept { return data_; }
 
 private:
     std::string_view data_;
@@ -160,9 +174,8 @@ void encode(const Game& game, std::string& body)
     }
 }
 
-Game decode(std::string_view body, bool headers_only = false)
+Game read_game_header(Bytes& bytes)
 {
-    Bytes bytes(body);
     const auto tag_count = bytes.integer<std::uint32_t>();
     const auto result = bytes.integer<std::uint8_t>();
     if (result > static_cast<std::uint8_t>(Result::draw) || tag_count > max_game_events) {
@@ -175,37 +188,48 @@ Game decode(std::string_view body, bool headers_only = false)
         auto name = bytes.text();
         game.tags.emplace_back(std::move(name), bytes.text());
     }
+    return game;
+}
+
+struct EventView {
+    EventKind kind;
+    std::uint16_t value = 0;
+    std::string_view text{};
+};
+
+EventView read_game_event(Bytes& bytes)
+{
+    const auto code = bytes.integer<std::uint8_t>();
+    if ((code & 1) == 0) {
+        const auto high = bytes.integer<std::uint8_t>();
+        return {EventKind::move, static_cast<std::uint16_t>(code | (high << 8))};
+    }
+    const auto kind = static_cast<EventKind>(code);
+    switch (kind) {
+    case EventKind::comment:
+    case EventKind::line_comment: return {kind, 0, bytes.read(bytes.integer<std::uint32_t>())};
+    case EventKind::nag: return {kind, bytes.integer<std::uint16_t>()};
+    case EventKind::branch:
+    case EventKind::end_branch: return {kind};
+    default: throw std::runtime_error("unknown binary game event");
+    }
+}
+
+Game decode(std::string_view body, bool headers_only = false)
+{
+    Bytes bytes(body);
+    auto game = read_game_header(bytes);
     if (headers_only) {
         return game;
     }
     // Moves take two bytes, so this covers typical games without regrowth.
-    game.events.reserve(body.size() / 2);
+    game.events.reserve(std::min(body.size() / 2, static_cast<std::size_t>(max_game_events)));
     while (!bytes.empty()) {
         if (game.events.size() == max_game_events) {
             throw std::runtime_error("binary game exceeds the event limit");
         }
-        const auto code = bytes.integer<std::uint8_t>();
-        if ((code & 1) == 0) {
-            const auto high = bytes.integer<std::uint8_t>();
-            game.events.push_back({EventKind::move, static_cast<std::uint16_t>(code | (high << 8)), {}});
-            continue;
-        }
-        const auto kind = static_cast<EventKind>(code);
-        switch (kind) {
-        case EventKind::comment:
-        case EventKind::line_comment:
-            game.events.push_back({kind, 0, bytes.text()});
-            break;
-        case EventKind::nag:
-            game.events.push_back({kind, bytes.integer<std::uint16_t>(), {}});
-            break;
-        case EventKind::branch:
-        case EventKind::end_branch:
-            game.events.push_back({kind, 0, {}});
-            break;
-        default:
-            throw std::runtime_error("unknown binary game event");
-        }
+        const auto event = read_game_event(bytes);
+        game.events.push_back({event.kind, event.value, std::string(event.text)});
     }
     if (game.result_index > game.events.size()) {
         throw std::runtime_error("invalid binary result position");
@@ -248,6 +272,109 @@ void read(std::istream& file, char* bytes, std::size_t length)
         throw std::runtime_error("truncated database file or read error");
     }
 }
+
+class EditedGames {
+public:
+    explicit EditedGames(const fs::path& directory) : path_(directory / "edits")
+    {
+        std::error_code error;
+        fs::directory_iterator files(path_, error);
+        if (error == std::errc::no_such_file_or_directory) return;
+        if (error) throw fs::filesystem_error("cannot list edited games", path_, error);
+        for (const auto& file : files) {
+            if (file.path().extension() != ".bin") continue;
+            const auto name = file.path().stem().string();
+            std::uint64_t ordinal = 0;
+            const auto [end, parse_error] = std::from_chars(name.data(), name.data() + name.size(), ordinal);
+            if (parse_error == std::errc{} && end == name.data() + name.size() && name == std::to_string(ordinal)) {
+                ordinals_.insert(ordinal);
+            }
+        }
+    }
+
+    bool read_if_edited(std::uint64_t ordinal, std::string& body) const
+    {
+        if (ordinals_.empty() || !ordinals_.contains(ordinal)) return false;
+        if (!read_record(path_, ordinal, body)) throw std::runtime_error("an edited game disappeared during the read");
+        return true;
+    }
+
+    static bool read_record(const fs::path& edits, std::uint64_t ordinal, std::string& body)
+    {
+        const auto file = edits / (std::to_string(ordinal) + ".bin");
+#ifdef _WIN32
+        // An open reader keeps the previous immutable record alive during atomic replacement.
+        const auto handle = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) {
+            const auto error = GetLastError();
+            if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return false;
+            throw fs::filesystem_error("cannot open the edited game", file,
+                std::error_code(static_cast<int>(error), std::system_category()));
+        }
+        std::unique_ptr<void, decltype(&CloseHandle)> guard(handle, CloseHandle);
+        LARGE_INTEGER size{};
+        if (!GetFileSizeEx(handle, &size) || size.QuadPart <= 0 || size.QuadPart > max_game_bytes) {
+            throw std::runtime_error("invalid edited game length");
+        }
+        body.resize(static_cast<std::size_t>(size.QuadPart));
+        DWORD read_size = 0;
+        if (!ReadFile(handle, body.data(), static_cast<DWORD>(body.size()), &read_size, nullptr) || read_size != body.size()) {
+            throw std::runtime_error("cannot read the edited game");
+        }
+#else
+        if (!fs::exists(file)) return false;
+        auto stream = open_file(file);
+        stream.seekg(0, std::ios::end);
+        const auto size = stream.tellg();
+        if (size <= 0 || size > static_cast<std::streamoff>(max_game_bytes)) throw std::runtime_error("invalid edited game length");
+        body.resize(static_cast<std::size_t>(size));
+        stream.seekg(0);
+        read(stream, body.data(), body.size());
+#endif
+        return true;
+    }
+
+private:
+    fs::path path_;
+    std::unordered_set<std::uint64_t> ordinals_;
+};
+
+class GameEditLock {
+public:
+    explicit GameEditLock(const fs::path& path)
+    {
+#ifdef _WIN32
+        handle_ = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        if (handle_ == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot lock the game for saving");
+#else
+        handle_ = open(path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0666);
+        if (handle_ < 0) throw std::runtime_error("cannot open the game save lock");
+        if (flock(handle_, LOCK_EX | LOCK_NB) != 0) {
+            close(handle_);
+            throw std::runtime_error("cannot lock the game for saving");
+        }
+#endif
+    }
+
+    GameEditLock(const GameEditLock&) = delete;
+    GameEditLock& operator=(const GameEditLock&) = delete;
+    ~GameEditLock()
+    {
+#ifdef _WIN32
+        CloseHandle(handle_);
+#else
+        close(handle_);
+#endif
+    }
+
+private:
+#ifdef _WIN32
+    HANDLE handle_;
+#else
+    int handle_;
+#endif
+};
 
 class StagedDatabase {
 public:
@@ -339,7 +466,7 @@ private:
 
 class DatabaseReader {
 public:
-    explicit DatabaseReader(const fs::path& directory)
+    explicit DatabaseReader(const fs::path& directory, bool read_edits = true)
         : index_(open_file(directory / "games.idx")), moves_(open_file(directory / "moves.dat"))
     {
         auto header = open_file(directory / "header.bin");
@@ -356,6 +483,7 @@ public:
             moves_size_ != fs::file_size(directory / "moves.dat")) {
             throw std::runtime_error("database files disagree with the header");
         }
+        if (read_edits) edits_.emplace(directory);
     }
 
     [[nodiscard]] std::uint64_t count() const noexcept { return count_; }
@@ -371,6 +499,7 @@ public:
         index_.seekg(static_cast<std::streamoff>(game * index_record_size));
         moves_.seekg(static_cast<std::streamoff>(offset));
         offset_ = offset;
+        ordinal_ = game;
     }
 
     void next(std::string& body)
@@ -382,6 +511,8 @@ public:
         body.resize(static_cast<std::size_t>(length));
         read(moves_, body.data(), body.size());
         offset_ += length;
+        if (edits_) edits_->read_if_edited(ordinal_, body);
+        ++ordinal_;
     }
 
     void finish() const
@@ -410,6 +541,8 @@ private:
     std::uint64_t count_ = 0;
     std::uint64_t moves_size_ = 0;
     std::uint64_t offset_ = 0;
+    std::uint64_t ordinal_ = 0;
+    std::optional<EditedGames> edits_;
 };
 
 struct Batch {
@@ -423,6 +556,55 @@ struct Batch {
     // The chunk's text, returned for reuse.
     std::string buffer;
 };
+
+template<typename Transform>
+void append_database(DatabaseReader& input, DatabaseWriter& output, std::stop_token stop, Transform transform)
+{
+    std::string body;
+    Batch batch;
+    for (std::uint64_t game = 0; game < input.count(); ++game) {
+        if (stop.stop_requested()) throw std::runtime_error("database copy cancelled");
+        input.next(body);
+        const auto next = transform(std::string_view(body));
+        batch.bodies.append(next);
+        batch.sizes.push_back(next.size());
+        if (batch.bodies.size() >= 2 * 1024 * 1024) {
+            output.append(batch.bodies, batch.sizes);
+            batch.bodies.clear();
+            batch.sizes.clear();
+        }
+    }
+    input.finish();
+    output.append(batch.bodies, batch.sizes);
+}
+
+std::string_view replace_player_tags(std::string_view body, const NameRules& names, std::string& rewritten,
+    std::uint64_t& replacements)
+{
+    Bytes bytes(body);
+    const auto count = bytes.integer<std::uint32_t>();
+    if (count > max_game_events) throw std::runtime_error("invalid binary game header");
+    constexpr std::size_t result_header = sizeof(std::uint8_t) + sizeof(std::uint32_t);
+    (void)bytes.read(result_header);
+    rewritten.clear();
+    std::size_t copied = 0;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const auto tag = bytes.read(bytes.integer<std::uint32_t>());
+        const auto start = body.size() - bytes.remaining().size();
+        const auto value = bytes.read(bytes.integer<std::uint32_t>());
+        if (tag != "White" && tag != "Black") continue;
+        const auto known = names.find(value);
+        if (known == names.end() || known->second == value) continue;
+        rewritten.append(body.substr(copied, start - copied));
+        append_string(rewritten, known->second);
+        copied = body.size() - bytes.remaining().size();
+        ++replacements;
+    }
+    if (copied == 0) return body;
+    rewritten.append(body.substr(copied));
+    if (rewritten.size() > max_game_bytes) throw std::runtime_error("binary game exceeds the byte limit");
+    return rewritten;
+}
 
 // Parses, replays, and encodes one chunk of whole PGN games.
 Batch parse_batch(PgnChunker::Chunk chunk, PgnEncoding encoding, std::stop_token stop)
@@ -541,7 +723,8 @@ private:
 class TableReader {
 public:
     explicit TableReader(const GameSource& source)
-        : count_(DatabaseReader(source.path).count()), index_(source.path / "games.idx"), moves_(source.path / "moves.dat")
+        : count_(DatabaseReader(source.path, false).count()), index_(source.path / "games.idx"), moves_(source.path / "moves.dat"),
+          edits_(source.path)
     {
         if (count_ != source.games) {
             throw std::runtime_error("database changed since it was opened");
@@ -559,6 +742,7 @@ public:
         if (length == 0 || length > max_game_bytes) {
             throw std::runtime_error("invalid game record length");
         }
+        if (edits_.read_if_edited(game, edited_body_)) return edited_body_;
         return moves_.at(offset, length);
     }
 
@@ -566,6 +750,8 @@ private:
     std::uint64_t count_;
     ReadMapping index_;
     ReadMapping moves_;
+    EditedGames edits_;
+    std::string edited_body_;
 };
 #else
 class TableReader {
@@ -717,10 +903,10 @@ void parallel_scan(std::uint64_t total, std::size_t slices, std::stop_token stop
     }
 }
 
-template<typename Selection, typename Visit>
+template<typename Selection, typename Visit, typename Include = std::nullptr_t>
 void scan_rows(std::span<const GameSource> sources, std::span<const std::uint64_t> offsets,
     std::uint64_t first, std::uint64_t last, Selection selection,
-    std::atomic<std::uint64_t>& scanned, std::stop_token stop, Visit visit)
+    std::atomic<std::uint64_t>& scanned, std::stop_token stop, Visit visit, Include include = nullptr)
 {
     constexpr bool selected = !std::is_same_v<Selection, std::nullptr_t>;
     const auto ordinal = [selection](std::uint64_t row) -> std::uint64_t {
@@ -742,10 +928,14 @@ void scan_rows(std::span<const GameSource> sources, std::span<const std::uint64_
             if constexpr (selected) {
                 if (game < begin || game >= end) break;
             }
-            if (((row - first) & 32767) == 0) {
+            constexpr auto interval = std::is_same_v<Include, std::nullptr_t> ? 32767 : 511;
+            if (((row - first) & interval) == 0) {
                 if (stop.stop_requested()) throw std::runtime_error("scan cancelled");
                 scanned += row - reported;
                 reported = row;
+            }
+            if constexpr (!std::is_same_v<Include, std::nullptr_t>) {
+                if (!include(game)) continue;
             }
             visit(row, input.body(game - begin));
         }
@@ -806,6 +996,38 @@ bool matches_year(std::string_view date, std::string_view year)
 
 }
 
+PreviewPosition detail::preview_position(const chess::Board& board)
+{
+    PreviewPosition position{};
+    for (std::size_t square = 0; square < position.pieces.size(); ++square) {
+        const auto piece = board.at(chess::Square(static_cast<int>(square)));
+        position.pieces[square] = static_cast<std::string_view>(piece).front();
+    }
+    position.white_to_move = board.sideToMove() == chess::Color::WHITE;
+    position.fen = board.getFen();
+    return position;
+}
+
+PreviewPosition detail::advance_preview(Replay& replay, chess::Move move)
+{
+    const auto& board = replay.board();
+    const auto side = board.sideToMove();
+    const auto number = board.fullMoveNumber();
+    const bool null = move == chess::Move::NULL_MOVE;
+    auto san = null ? std::string("Z0") : chess::uci::moveToSan(board, move);
+    auto uci = null ? std::string("0000") : chess::uci::moveToUci(move, board.chess960());
+    replay.apply(move);
+    auto position = preview_position(board);
+    position.san = std::move(san);
+    position.uci = std::move(uci);
+    position.move_number = number;
+    if (!null) {
+        position.from = move.from().index();
+        position.to = move.typeOf() == chess::Move::CASTLING ? board.kingSq(side).index() : move.to().index();
+    }
+    return position;
+}
+
 std::uint32_t GameOrder::ordinal(std::size_t position, bool descending) const
 {
     if (!descending || groups.empty() || position >= groups.back()) {
@@ -820,21 +1042,465 @@ std::uint32_t GameOrder::ordinal(std::size_t position, bool descending) const
 std::expected<GameSource, std::string> open_game_source(const fs::path& directory)
 {
     try {
-        return GameSource{directory, DatabaseReader(directory).count()};
+        return GameSource{directory, DatabaseReader(directory, false).count()};
+    } catch (const std::exception& error) {
+        return std::unexpected(error.what());
+    }
+}
+
+std::expected<GamePreview, std::string> read_game_preview(const GameSource& source, std::uint64_t ordinal, std::stop_token stop)
+{
+    try {
+        if (stop.stop_requested()) throw std::runtime_error("preview cancelled");
+        if (ordinal >= source.games) throw std::runtime_error("game is outside the database");
+        TableReader input(source);
+        Bytes bytes(input.body(ordinal));
+        const auto game = read_game_header(bytes);
+        if (game.result_index > max_game_events) throw std::runtime_error("invalid binary result position");
+
+        GamePreview preview;
+        preview.chess960 = is_chess960(normalized_variant(tag(game.tags, "Variant")));
+        preview.headers = {std::string(tag(game.tags, "White")), std::string(tag(game.tags, "Black")),
+            std::string(result_text(game.result)), std::string(tag(game.tags, "Event")), std::string(tag(game.tags, "Date"))};
+        Replay replay(game.tags);
+        preview.positions.reserve(std::min<std::size_t>(game.result_index, preview_plies) + 1);
+        preview.positions.push_back(preview_position(replay.board()));
+        std::size_t depth = 0;
+        for (std::uint32_t i = 0; i < game.result_index; ++i) {
+            if ((i & 255) == 0 && stop.stop_requested()) throw std::runtime_error("preview cancelled");
+            const auto event = read_game_event(bytes);
+            if (event.kind == EventKind::branch) {
+                if (++depth > max_variation_depth) throw std::runtime_error("variation exceeds the nesting limit");
+            } else if (event.kind == EventKind::end_branch) {
+                if (depth == 0) throw std::runtime_error("unmatched variation");
+                --depth;
+            } else if (event.kind == EventKind::move && depth == 0) {
+                if (preview.positions.size() > preview_plies) {
+                    preview.truncated = true;
+                    break;
+                }
+                const auto move = replay.decode_move(event.value);
+                if (!replay.legal(move)) throw std::runtime_error("illegal move in binary game");
+                preview.positions.push_back(advance_preview(replay, move));
+            }
+        }
+        if (depth != 0) throw std::runtime_error("unmatched variation");
+        return preview;
+    } catch (const std::exception& error) {
+        return std::unexpected(error.what());
+    }
+}
+
+std::expected<EncodedBoardMove, BoardMoveError> detail::board_move(std::string_view fen, bool chess960, int from, int to, char promotion)
+{
+    if (from < 0 || from >= 64 || to < 0 || to >= 64 || fen.empty()) return std::unexpected(BoardMoveError::illegal);
+    try {
+        Replay replay({{"FEN", std::string(fen)}, {"Variant", chess960 ? "Chess960" : "Standard"}});
+        chess::Movelist moves;
+        chess::movegen::legalmoves(moves, replay.board());
+        const auto played = [&replay](chess::Move move) {
+            return EncodedBoardMove{encode_move(move), advance_preview(replay, move)};
+        };
+        std::optional<chess::Move> castle;
+        for (const auto move : moves) {
+            if (move.from().index() != from) continue;
+            if (move.typeOf() == chess::Move::CASTLING) {
+                const int king = (from / 8) * 8 + (move.to().index() > from ? 6 : 2);
+                if (move.to().index() == to) return played(move);
+                if (king == to && from != to) castle = move;
+                continue;
+            }
+            if (move.to().index() != to) continue;
+            if (move.typeOf() == chess::Move::PROMOTION) {
+                if (promotion == '\0') return std::unexpected(BoardMoveError::promotion_required);
+                constexpr std::string_view types = "pnbrqk";
+                if (types[static_cast<std::size_t>(static_cast<int>(move.promotionType()))] != promotion) continue;
+            }
+            return played(move);
+        }
+        if (castle) return played(*castle);
+    } catch (const std::exception&) {
+        // The GUI uses positions produced by the core. Treat an unusable position as an illegal drop.
+    }
+    return std::unexpected(BoardMoveError::illegal);
+}
+
+std::expected<PreviewPosition, BoardMoveError> play_board_move(std::string_view fen, bool chess960, int from, int to, char promotion)
+{
+    auto move = board_move(fen, chess960, from, to, promotion);
+    if (!move) return std::unexpected(move.error());
+    return std::move(move->position);
+}
+
+std::string detail::read_game_record(const GameSource& source, std::uint64_t ordinal)
+{
+    DatabaseReader reader(source.path, false);
+    if (reader.count() != source.games) throw std::runtime_error("database changed since it was opened");
+    if (ordinal >= reader.count()) throw std::runtime_error("game is outside the database");
+    std::string body;
+    if (!EditedGames::read_record(source.path / "edits", ordinal, body)) {
+        reader.seek(ordinal);
+        reader.next(body);
+    }
+    return body;
+}
+
+Game detail::decode_game_record(std::string_view body) { return decode(body); }
+
+std::string detail::encode_game_record(const Game& game)
+{
+    std::string body;
+    encode(game, body);
+    return body;
+}
+
+void detail::replace_game_record(const GameSource& source, std::uint64_t ordinal, std::string_view original,
+    std::string_view replacement, std::stop_token stop)
+{
+    if (stop.stop_requested()) throw std::runtime_error("game save cancelled");
+    const auto directory = source.path / "edits";
+    fs::create_directory(directory);
+    const auto key = std::to_string(ordinal);
+    const GameEditLock lock(directory / (key + ".lock"));
+    if (read_game_record(source, ordinal) != original) {
+        throw std::runtime_error("this game changed on disk since it was opened");
+    }
+    if (replacement == original) return;
+
+    const auto staging = directory / (key + ".pending");
+    const auto target = directory / (key + ".bin");
+    try {
+        fs::remove(staging); // Recover a save interrupted before publication.
+        auto output = create_file(staging);
+        write(output, replacement);
+        output.close();
+#ifdef _WIN32
+        {
+            const auto handle = CreateFileW(staging.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (handle == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open the staged game for flush");
+            std::unique_ptr<void, decltype(&CloseHandle)> guard(handle, CloseHandle);
+            if (!FlushFileBuffers(handle)) throw std::runtime_error("cannot flush the staged game");
+        }
+        for (int retry = 0; ; ++retry) {
+            if (stop.stop_requested()) throw std::runtime_error("game save cancelled");
+            if (MoveFileExW(staging.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) break;
+            const auto error = GetLastError();
+            if (retry == 5 || (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED)) {
+                throw fs::filesystem_error("cannot publish the edited game", target,
+                    std::error_code(static_cast<int>(error), std::system_category()));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+#else
+        const int handle = open(staging.c_str(), O_WRONLY | O_CLOEXEC);
+        if (handle < 0) throw std::runtime_error("cannot open the staged game for flush");
+        const int flushed = fsync(handle);
+        close(handle);
+        if (flushed != 0) throw std::runtime_error("cannot flush the staged game");
+        if (stop.stop_requested()) throw std::runtime_error("game save cancelled");
+        fs::rename(staging, target);
+#endif
+    } catch (...) {
+        std::error_code ignored;
+        fs::remove(staging, ignored);
+        throw;
+    }
+}
+
+std::expected<GameCatalog, std::string> build_game_catalog(std::span<const GameSource> sources,
+    std::stop_token stop, const SortObserver& observer)
+{
+    try {
+        const auto offsets = source_offsets(sources);
+        const auto total = offsets.back();
+        std::vector<CatalogBuilder> slices(scan_count(total));
+        parallel_scan(total, slices.size(), stop, observer,
+            [&](std::size_t slice, std::uint64_t first, std::uint64_t last, auto& scanned, std::stop_token work_stop) {
+                HeaderProjection projection;
+                scan_rows(sources, offsets, first, last, nullptr, scanned, work_stop,
+                    [&](std::uint64_t, std::string_view body) { slices[slice].add(projection.catalog_headers(body)); });
+            });
+        if (observer) observer(total, total);
+        if (stop.stop_requested()) throw std::runtime_error("catalog cancelled");
+        if (slices.empty()) return GameCatalog{};
+        auto builder = std::move(slices.front());
+        for (std::size_t i = 1; i < slices.size(); ++i) builder.merge(std::move(slices[i]), stop);
+        return builder.finish(stop);
+    } catch (const std::exception& error) {
+        return std::unexpected(error.what());
+    }
+}
+
+std::vector<std::size_t> find_catalog_rows(const GameCatalog& catalog, CatalogSection section, std::string_view query,
+    std::stop_token stop)
+{
+    TextFilter text(query);
+    std::vector<std::size_t> rows;
+    const auto count = section == CatalogSection::players ? catalog.players.size() : catalog.tournaments.size();
+    for (std::size_t row = 0; row < count; ++row) {
+        if ((row & 4095) == 0 && stop.stop_requested()) return {};
+        if (section == CatalogSection::players) {
+            if (text.matches(catalog.players[row].name)) rows.push_back(row);
+        } else {
+            const auto& key = catalog.tournaments[row].key;
+            if (text.matches(key.event) || text.matches(key.site)) rows.push_back(row);
+        }
+    }
+    return rows;
+}
+
+namespace {
+
+// Three bits in a 512-bit signature exclude most unrelated games. Collisions
+// cost a replay, never a false match. Extremely large sources fall back to replay.
+using Signature = std::array<std::uint64_t, 8>;
+
+void mark_position(Signature& bits, std::uint64_t key)
+{
+    for (int i = 0; i < 3; ++i, key >>= 9) bits[(key >> 6) & 7] |= std::uint64_t{1} << (key & 63);
+}
+
+// Replays main lines for a scan. It keeps its board between games, so that a game from the standard
+// starting position costs no allocation or FEN parsing.
+class MainLineWalker {
+public:
+    // Calls visit(board, next move, result) for each position until it returns true.
+    template<typename Visit>
+    void walk(std::string_view body, std::stop_token stop, Visit visit)
+    {
+        Bytes bytes(body);
+        const auto tag_count = bytes.integer<std::uint32_t>();
+        const auto result_code = bytes.integer<std::uint8_t>();
+        const auto result_index = bytes.integer<std::uint32_t>();
+        if (result_code > static_cast<std::uint8_t>(Result::draw) || tag_count > max_game_events) {
+            throw std::runtime_error("invalid binary game header");
+        }
+        if (result_index > max_game_events) throw std::runtime_error("invalid binary result position");
+        const auto result = static_cast<Result>(result_code);
+        setup_.clear();
+        for (std::uint32_t i = 0; i < tag_count; ++i) {
+            const auto name = bytes.read(bytes.integer<std::uint32_t>());
+            const auto value = bytes.read(bytes.integer<std::uint32_t>());
+            if (name == "FEN" || name == "SetUp" || name == "Variant") setup_.emplace_back(name, value);
+        }
+        replay_ = setup_.empty() ? standard_ : Replay(setup_);
+
+        std::size_t depth = 0;
+        for (std::uint32_t i = 0; i < result_index; ++i) {
+            if ((i & 255) == 0 && stop.stop_requested()) throw std::runtime_error("position scan cancelled");
+            const auto event = read_game_event(bytes);
+            if (event.kind == EventKind::branch) {
+                if (++depth > max_variation_depth) throw std::runtime_error("variation exceeds the nesting limit");
+            } else if (event.kind == EventKind::end_branch) {
+                if (!depth) throw std::runtime_error("unmatched variation");
+                --depth;
+            } else if (!depth && event.kind == EventKind::move) {
+                const auto move = replay_.decode_move(event.value);
+                if (!replay_.legal(move)) throw std::runtime_error("illegal move in binary game");
+                if (visit(replay_.board(), move, result)) return;
+                replay_.apply(move);
+            }
+        }
+        if (depth) throw std::runtime_error("unmatched variation");
+        visit(replay_.board(), chess::Move(chess::Move::NO_MOVE), result);
+    }
+
+private:
+    const Replay standard_{Tags{}};
+    Replay replay_{standard_};
+    Tags setup_;
+};
+
+// Piece and pawn counts never grow, and a pawn never returns to its home rank. Once a game
+// has less than the target in any of these, the target is out of reach.
+class Reachability {
+public:
+    explicit Reachability(const chess::Board& target)
+        : sides_{Side(target, chess::Color::WHITE), Side(target, chess::Color::BLACK)} {}
+
+    [[nodiscard]] bool lost(const chess::Board& board) const
+    {
+        return lost(Side(board, chess::Color::WHITE), sides_[0]) || lost(Side(board, chess::Color::BLACK), sides_[1]);
+    }
+
+private:
+    struct Side {
+        Side(const chess::Board& board, chess::Color color)
+            : pieces(board.us(color).count()), pawns(board.pieces(chess::PieceType::PAWN, color).count()),
+              home(board.pieces(chess::PieceType::PAWN, color).getBits() &
+                  (color == chess::Color::WHITE ? 0xFF00ULL : 0xFF000000000000ULL)) {}
+        int pieces;
+        int pawns;
+        std::uint64_t home;
+    };
+
+    static bool lost(const Side& now, const Side& target)
+    {
+        return now.pieces < target.pieces || now.pawns < target.pawns || (target.home & ~now.home) != 0;
+    }
+
+    std::array<Side, 2> sides_;
+};
+
+std::size_t position_workers(std::uint64_t total)
+{
+    return total == 0 ? 0 : static_cast<std::size_t>(std::clamp<std::uint64_t>(total / 1024, 1, worker_count()));
+}
+
+bool same_position(const chess::Board& board, const chess::Board& target)
+{
+    if (board.hash() != target.hash() || board.chess960() != target.chess960() ||
+        board.sideToMove() != target.sideToMove() || board.enpassantSq() != target.enpassantSq() ||
+        board.castlingRights() != target.castlingRights()) return false;
+    for (int square = 0; square < 64; ++square) {
+        if (board.at(chess::Square(square)) != target.at(chess::Square(square))) return false;
+    }
+    return true;
+}
+
+struct PositionSlice {
+    GameSelection matches;
+    std::unordered_map<std::uint16_t, OpeningMove> moves;
+    std::uint32_t ended = 0;
+};
+
+}
+
+bool PositionIndex::covers(std::span<const GameSource> sources) const
+{
+    return std::ranges::equal(sources_, sources);
+}
+
+bool PositionIndex::candidate(std::size_t row, std::uint64_t key) const
+{
+    if (signatures_.empty()) return true;
+    const auto& bits = signatures_.at(row);
+    for (int i = 0; i < 3; ++i, key >>= 9) {
+        if (!(bits[(key >> 6) & 7] & (std::uint64_t{1} << (key & 63)))) return false;
+    }
+    return true;
+}
+
+std::expected<std::shared_ptr<const PositionIndex>, std::string> PositionIndex::build(
+    std::span<const GameSource> sources, std::stop_token stop, const SortObserver& observer)
+{
+    try {
+        if (stop.stop_requested()) throw std::runtime_error("index cancelled");
+        const auto offsets = source_offsets(sources);
+        const auto total = offsets.back();
+        auto index = std::make_shared<PositionIndex>();
+        index->sources_.assign_range(sources);
+        constexpr auto max_bytes = 256ULL * 1024 * 1024;
+        if (total > max_bytes / sizeof(Signature)) return index;
+        index->signatures_.resize(static_cast<std::size_t>(total));
+        parallel_scan(total, position_workers(total), stop, observer,
+            [&](std::size_t, auto first, auto last, auto& scanned, std::stop_token token) {
+                MainLineWalker walker;
+                scan_rows(sources, offsets, first, last, nullptr, scanned, token,
+                    [&](std::uint64_t row, std::string_view body) {
+                        auto& bits = index->signatures_[row];
+                        walker.walk(body, token, [&](const chess::Board& board, chess::Move, Result) {
+                            mark_position(bits, board.hash());
+                            return false;
+                        });
+                    }, [](std::uint64_t) { return true; });
+            });
+        if (observer) observer(total, total);
+        if (stop.stop_requested()) throw std::runtime_error("index cancelled");
+        return index;
+    } catch (const std::exception& error) {
+        return std::unexpected(error.what());
+    }
+}
+
+std::expected<OpeningTree, std::string> search_position(std::span<const GameSource> sources,
+    const PositionQuery& query, const PositionIndex* index, std::stop_token stop, const SortObserver& observer)
+{
+    try {
+        if (query.fen.empty()) throw std::runtime_error("enter a position FEN");
+        if (index && !index->covers(sources)) throw std::runtime_error("position index belongs to a different source");
+        const Replay target({{"FEN", query.fen}, {"Variant", query.chess960 ? "Chess960" : "Standard"}});
+        const Reachability reachable(target.board());
+        const auto offsets = source_offsets(sources);
+        const auto total = offsets.back();
+        std::vector<PositionSlice> slices(position_workers(total));
+        parallel_scan(total, slices.size(), stop, observer,
+            [&](std::size_t slice, auto first, auto last, auto& scanned, std::stop_token token) {
+                auto& out = slices[slice];
+                MainLineWalker walker;
+                scan_rows(sources, offsets, first, last, nullptr, scanned, token,
+                    [&](std::uint64_t row, std::string_view body) {
+                        walker.walk(body, token, [&](const chess::Board& board, chess::Move move, Result result) {
+                            if (!same_position(board, target.board())) return reachable.lost(board);
+                            out.matches.push_back(static_cast<std::uint32_t>(row));
+                            if (move == chess::Move::NO_MOVE) {
+                                ++out.ended;
+                                return true;
+                            }
+                            auto& item = out.moves[encode_move(move)];
+                            if (item.san.empty()) {
+                                const bool null = move == chess::Move::NULL_MOVE;
+                                item.san = null ? "Z0" : chess::uci::moveToSan(board, move);
+                                item.uci = null ? "0000" : chess::uci::moveToUci(move, board.chess960());
+                            }
+                            switch (result) {
+                            case Result::white_win: ++item.white; break;
+                            case Result::black_win: ++item.black; break;
+                            case Result::draw: ++item.draws; break;
+                            case Result::unfinished: ++item.unfinished; break;
+                            }
+                            return true;
+                        });
+                    }, [&](std::uint64_t row) { return !index || index->candidate(row, target.board().hash()); });
+            });
+        if (observer) observer(total, total);
+        OpeningTree tree;
+        for (const auto& slice : slices) {
+            if (stop.stop_requested()) throw std::runtime_error("search cancelled");
+            tree.matches.append_range(slice.matches);
+            tree.ended += slice.ended;
+            for (const auto& [code, item] : slice.moves) {
+                const auto found = std::ranges::find(tree.moves, item.uci, &OpeningMove::uci);
+                if (found == tree.moves.end()) tree.moves.push_back(item);
+                else {
+                    found->white += item.white;
+                    found->draws += item.draws;
+                    found->black += item.black;
+                    found->unfinished += item.unfinished;
+                }
+            }
+        }
+        std::ranges::sort(tree.moves, [](const auto& a, const auto& b) {
+            return a.games() == b.games() ? a.san < b.san : a.games() > b.games();
+        });
+        if (stop.stop_requested()) throw std::runtime_error("search cancelled");
+        return tree;
     } catch (const std::exception& error) {
         return std::unexpected(error.what());
     }
 }
 
 std::expected<GameSelection, std::string> filter_games(std::span<const GameSource> sources, const GameFilter& filter,
-    std::stop_token stop, const SortObserver& observer)
+    std::stop_token stop, const SortObserver& observer, const GameSelection* position_matches)
 {
     try {
         if (!filter.year.empty() && (filter.year.size() != 4 || !std::ranges::all_of(filter.year, digit))) {
             throw std::runtime_error("enter a four-digit year");
         }
         const auto offsets = source_offsets(sources);
-        const auto total = offsets.back();
+        GameSelection scoped;
+        const auto* position = std::get_if<PositionQuery>(&filter.scope);
+        if (position && !position_matches) {
+            auto tree = search_position(sources, *position, nullptr, stop, observer);
+            if (!tree) return std::unexpected(tree.error());
+            if (filter.player.empty() && filter.event.empty() && filter.year.empty()) return std::move(tree->matches);
+            scoped = std::move(tree->matches);
+            position_matches = &scoped;
+        }
+        if (!position) position_matches = nullptr;
+        const auto total = position_matches ? position_matches->size() : offsets.back();
+        const auto* player_scope = std::get_if<std::string>(&filter.scope);
+        const auto* tournament_scope = std::get_if<TournamentKey>(&filter.scope);
         std::vector<GameSelection> matches(scan_count(total));
         parallel_scan(total, matches.size(), stop, observer,
             [&](std::size_t slice, std::uint64_t first, std::uint64_t last, auto& scanned, std::stop_token work_stop) {
@@ -842,14 +1508,22 @@ std::expected<GameSelection, std::string> filter_games(std::span<const GameSourc
                 std::string derived;
                 TextFilter player(filter.player);
                 TextFilter event(filter.event);
-                scan_rows(sources, offsets, first, last, nullptr, scanned, work_stop,
-                    [&](std::uint64_t row, std::string_view body) {
-                        if (!filter.year.empty() && !matches_year(header.sort_value(body, "Date", derived), filter.year)) return;
-                        if (!filter.event.empty() && !event.matches(header.sort_value(body, "Event", derived))) return;
-                        if (!filter.player.empty() && !player.matches(header.sort_value(body, "White", derived)) &&
-                            !player.matches(header.sort_value(body, "Black", derived))) return;
-                        matches[slice].push_back(static_cast<std::uint32_t>(row));
-                    });
+                const auto visit = [&](std::uint64_t row, std::string_view body) {
+                    if (!filter.year.empty() && !matches_year(header.sort_value(body, "Date", derived), filter.year)) return;
+                    if (!filter.event.empty() && !event.matches(header.sort_value(body, "Event", derived))) return;
+                    if (!filter.player.empty() && !player.matches(header.sort_value(body, "White", derived)) &&
+                        !player.matches(header.sort_value(body, "Black", derived))) return;
+                    if (player_scope && header.sort_value(body, "White", derived) != *player_scope &&
+                        header.sort_value(body, "Black", derived) != *player_scope) return;
+                    if (tournament_scope) {
+                        if (header.sort_value(body, "Event", derived) != tournament_scope->event ||
+                            header.sort_value(body, "Site", derived) != tournament_scope->site ||
+                            header.catalog_headers(body).edition != tournament_scope->edition) return;
+                    }
+                    matches[slice].push_back(position_matches ? (*position_matches)[row] : static_cast<std::uint32_t>(row));
+                };
+                if (position_matches) scan_rows(sources, offsets, first, last, position_matches, scanned, work_stop, visit);
+                else scan_rows(sources, offsets, first, last, nullptr, scanned, work_stop, visit);
             });
         if (observer) observer(total, total);
         if (stop.stop_requested()) throw std::runtime_error("filter cancelled");
@@ -968,17 +1642,23 @@ std::expected<GameOrder, std::string> sort_games(std::span<const GameSource> sou
 
 std::expected<GameTablePage, std::string> game_table_page(
     std::span<const GameSource> sources, std::uint64_t first, std::uint32_t limit,
-    const GameOrder* order, bool descending, std::stop_token stop, const GameSelection* selection)
+    const GameOrder* order, bool descending, std::stop_token stop, const GameSelection* selection,
+    std::vector<GameReference>* references)
 {
     try {
         const auto offsets = source_offsets(sources);
         const auto total = selection ? selection->size() : offsets.back();
         if (order && order->rows.size() != total) throw std::runtime_error("game order is stale");
-        if (first >= total) return GameTablePage{};
+        if (first >= total) {
+            if (references) references->clear();
+            return GameTablePage{};
+        }
         std::vector<std::unique_ptr<TableReader>> readers(sources.size());
         GameTablePage page;
+        std::vector<GameReference> locations;
         const auto count = std::min<std::uint64_t>(limit, total - first);
         page.reserve(static_cast<std::size_t>(count));
+        if (references) locations.reserve(static_cast<std::size_t>(count));
         HeaderProjection header;
         std::string derived;
         const auto columns = game_columns();
@@ -990,13 +1670,16 @@ std::expected<GameTablePage, std::string> game_table_page(
             if (game >= offsets.back()) throw std::runtime_error("game selection is out of range");
             const auto source = static_cast<std::size_t>(std::ranges::upper_bound(offsets, game) - offsets.begin() - 1);
             if (!readers[source]) readers[source] = std::make_unique<TableReader>(sources[source]);
-            header.reset(readers[source]->body(game - offsets[source]));
+            const auto local = game - offsets[source];
+            if (references) locations.push_back({source, local});
+            header.reset(readers[source]->body(local));
             auto& row = page.emplace_back();
             row.reserve(columns.size());
             for (const auto& column : columns) {
                 row.emplace_back(header.value(column.tag, derived));
             }
         }
+        if (references) *references = std::move(locations);
         return page;
     } catch (const std::exception& error) {
         return std::unexpected(error.what());
@@ -1071,28 +1754,43 @@ std::expected<std::uint64_t, std::string> save_databases(
         DatabaseWriter output(destination);
         for (const auto& source : sources) {
             DatabaseReader input(source);
-            std::string body;
-            Batch batch;
-            for (std::uint64_t game = 0; game < input.count(); ++game) {
-                if (stop.stop_requested()) {
-                    throw std::runtime_error("save cancelled");
-                }
-                input.next(body);
-                batch.bodies.append(body);
-                batch.sizes.push_back(body.size());
-                if (batch.bodies.size() >= 2 * 1024 * 1024) {
-                    output.append(batch.bodies, batch.sizes);
-                    batch.bodies.clear();
-                    batch.sizes.clear();
-                }
-            }
-            input.finish();
-            output.append(batch.bodies, batch.sizes);
+            append_database(input, output, stop, [](std::string_view body) { return body; });
         }
         if (stop.stop_requested()) {
             throw std::runtime_error("save cancelled");
         }
         return output.finish();
+    } catch (const std::exception& error) {
+        return std::unexpected(error.what());
+    }
+}
+
+std::expected<NameNormalization, std::string> normalize_player_names(std::span<const GameSource> sources,
+    const fs::path& names_file, const fs::path& destination, std::stop_token stop, const ImportObserver& observer)
+{
+    try {
+        if (sources.empty() || !destination.has_filename()) throw std::runtime_error("select games and a new database folder");
+        const auto names = load_player_names(names_file, stop);
+        if (names.empty()) throw std::runtime_error("enter name parts for at least one alias");
+        if (stop.stop_requested()) throw std::runtime_error("player-name job cancelled");
+        DatabaseWriter output(destination);
+        NameNormalization result;
+        std::uint64_t bytes = 0;
+        std::string rewritten;
+        for (const auto& source : sources) {
+            DatabaseReader input(source.path);
+            if (input.count() != source.games) throw std::runtime_error("database changed since it was opened");
+            append_database(input, output, stop, [&](std::string_view body) {
+                bytes += body.size();
+                ++result.games;
+                if (observer && (result.games & 4095) == 0) observer({result.games, bytes});
+                return replace_player_tags(body, names, rewritten, result.replacements);
+            });
+        }
+        if (observer) observer({result.games, bytes});
+        if (stop.stop_requested()) throw std::runtime_error("player-name job cancelled");
+        result.games = output.finish();
+        return result;
     } catch (const std::exception& error) {
         return std::unexpected(error.what());
     }

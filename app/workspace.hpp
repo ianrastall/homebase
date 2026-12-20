@@ -21,6 +21,9 @@ public:
 
     [[nodiscard]] bool smokeTest();
 
+protected:
+    bool eventFilter(QObject* target, QEvent* event) override;
+
 private:
     using Window = WorkspaceViewModel::Window;
 
@@ -29,6 +32,7 @@ private:
     void addImportMenu(QMainWindow& window);
     void addFileCommands(QMenu& file);
     void showSettings();
+    bool confirmDiscardBoardEdits();
 
     WorkspaceViewModel& viewModel_;
     std::array<std::unique_ptr<QMainWindow>, 5> windows_;

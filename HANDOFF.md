@@ -93,3 +93,98 @@ The Cuba imports produced identical hashes for all three database files across r
 The multi-million-game check used `D:\pgn\twic\twic_collection.pgn`. The original stopped at a forfeit recorded as `(+)-(-)`. For the benchmark, pgn-extract 22-07 normalized a copy in ten game-aligned slices. The benchmark selected standard starting positions and main lines with consistent result tags and terminators. This produced 3,609,027 games from 3,289,851,253 input bytes. Release imported them in 32.709 s, reopened and exported them in 36.929 s, and reimported the export in 40.875 s. The original and reimported databases had identical SHA-256 hashes for `header.bin`, `games.idx`, and `moves.dat`. The raw archive still requires normalization and result cleanup for a full import.
 
 Phase 3 continues with the Players and Tournaments tabs and a game preview. Keep the storage format provisional until the header layout and move codec comparison are complete.
+
+## 0.6.0 Database window and Board handoff on December 6, 2026
+
+- Players and Tournaments share a cancellable summary scan that starts when either tab opens. Players show games, separate White and Black scores, recorded Elo ranges, and activity dates. Tournaments show site, edition, dates, rounds, and game count. **Show games** restricts the Games tab to the exact selected name or tournament edition, with quick filters available within that selection.
+- The Games tab sends the selected row's native record to the preview. Opening that row on the Board preserves the Board game when the database selection changes. Both replay the main line from the recorded starting position, including Chess960. Preview and Board replay currently show up to 1,024 plies. The next Board work is variation navigation, annotation, undo, and saving.
+- Databases has visible **Open Database** and **Import PGN** controls and remembers recently opened or saved databases. Homebase also accepts a native database folder on its desktop command line. The local `D:\Homebase Databases\2024 Tournament Sample.ocdb` contains 4,319 games, 1,056 players, and five tournament editions from four PGNs already in `D:\tournaments`.
+
+Release measurements on the same 16-thread Windows workstation, with warm caches and medians of three runs. The preview measurement is the median of 25 selected games in each run and covers opening and replay in the core.
+
+| Workload | Full Super Cuba, 228,707 games | Synthetic fixture, 12.9 million games |
+| --- | ---: | ---: |
+| Build both summaries | 0.16 s | 1.67 s |
+| Open one tournament's game selection | 0.05 s (91 games) | 0.63 s (258,000 games) |
+| Open and replay one preview | 0.56 ms | 0.57 ms |
+
+The synthetic catalog matched the expected game, tournament, player, and round counts. The full Cuba archive imported all 228,707 games. An independent scan of its native records matched the catalog's 30,277 players, 10,374 tournament editions, and their total game counts. On the separate 129,558-game Cuba prefix, PGN exports from 0.5.0 and 0.6.0 matched by SHA-256 and had median times of 0.71 s and 0.68 s, respectively.
+
+Both Windows presets passed all six checks, and the headless Release build passed all three. `build/installer/HomebaseSetup-0.6.0.exe` upgraded `D:\Homebase` in place. The installed app and CLI passed without the Qt SDK on `PATH`. Native UI checks covered reopening the sample from the Start-launched Databases window, opening a selected player's or tournament's games, and replaying a game in the preview and the separate Board window.
+
+## 0.7.0 Board, Clipbase, and player names
+
+- Workspace windows start maximized with Windows title bars and status bars. F11 toggles fullscreen. Dock content and file dialogs use the shared dark theme.
+- The square Board and Game Preview draw the Merida SVGs on muted blue squares with a border and coordinates on all four sides. Legal drops replay the recorded move or start a temporary analysis line. The main line wraps as clickable inline notation. The Board status bar shows whose turn it is. The Survey tab shows weighted continuations from a Polyglot book for the chosen standard-chess position and exports them as PGN.
+- PGN import opens the Games tab in Clipbase. **Remove from List** clears the recent entry. **Delete Database** confirms the folder path, sends the saved database to the Recycle Bin, and moves the browser to Clipbase if it was showing that database.
+- **Export Name Template** lists the recorded aliases in an editable UTF-8 TSV with family, given, particle, and suffix fields. **Normalize Player Names** accepts TSV or a packed binary file and replaces exact mapped White and Black tags while writing a new database. The original remains available.
+
+Release measurements on the 16-thread Windows workstation used 250,000 synthetic games with 500,000 distinct aliases. Medians of three runs were 1.20 s to pack the TSV, 1.04 s to normalize directly from TSV, and 0.72 s to normalize from the packed file. The TSV occupied 18,000,035 bytes and the binary occupied 17,500,012 bytes. Every run replaced all 500,000 name tags. The three files in each resulting native database matched between the two inputs by SHA-256. The full 228,707-game Super Cuba fixture still returned 30,277 players and 10,374 tournament editions. A preview opened and replayed in 0.65 ms across three runs, each measuring 25 games.
+
+Both Windows presets passed all six checks and the headless Release build passed all three. A native Board check dragged e2 to e4 and restored the recorded line. A Qt integration probe verified wrapping at a reduced width, jumping to a move by clicking its notation, looking up the Board position in a book from the Windows Polyglot tool, and exporting the survey as PGN. `build/installer/HomebaseSetup-0.7.0.exe` upgraded `D:\Homebase` in place. The installed app passed its Windows startup and fullscreen restoration checks with the Qt SDK off `PATH` and launched through the Homebase Start shortcut.
+
+## 0.7.1 Automatic player-name normalization
+
+**Normalize Player Names** loads the bundled Scid spelling list and asks for the destination `.ocdb` copy. The list contains 724,730 exact aliases from the April 2021 data and unambiguous spelling forms derived from it. **Tools → Normalize with Custom List** accepts an edited TSV or packed `.bin`.
+
+Release normalized 43,281 name tags across the 228,707-game Super Cuba fixture in a median of 1.24 s over three runs on the 16-thread Windows workstation. A second pass over the normalized output changed zero tags and produced identical hashes for `header.bin`, `games.idx`, and `moves.dat`.
+
+Debug and Release passed all six checks, and headless Release passed all three. `build/installer/HomebaseSetup-0.7.1.exe` upgraded `D:\Homebase`. The installed app passed a native startup check without the Qt SDK on `PATH`. Launched from Start, the installed app went straight to the save dialog and opened the normalized copy with both player tags corrected.
+
+## 0.8.0 Board editing and database saves
+
+- The Board loads the complete move tree. **Continuations** selects a line at each fork. Enter moves by dragging pieces, then use **Game** to promote, demote or delete a line. **Annotations** edits move and starting-position comments and NAGs. Undo and redo work across saves. Closing the Board or opening another game prompts before discarding unsaved edits.
+- **Save Game** publishes a complete game record in the `.ocdb` folder's `edits` subfolder. Game previews, lists, copies and PGN exports show the edited record. Back up the entire `.ocdb` folder. Homebase versions before 0.8.0 read the original base records.
+- Release opened one game in the 12.9-million-game synthetic fixture in a median of 0.59 ms and saved it in 99 ms, including the file flush, over seven runs on the 16-thread Windows workstation. Two concurrent saves of that game published one complete edit from competing copies. The save also recovered an interrupted staging file.
+- Four Release exports of the 228,707-game unedited Super Cuba fixture produced identical SHA-256 hashes under 0.7.1 and 0.8.0. Median elapsed times were 1.20 s and 0.96 s, respectively.
+- Debug and Release passed all six checks, and headless Release passed all three. `build/installer/HomebaseSetup-0.8.0.exe` upgraded `D:\Homebase` and passed a native startup check without the Qt SDK on `PATH`. In the app launched from Start, a nested variation accepted a dragged move, a comment and a NAG. Undo, redo, save and the unsaved-edits prompt worked. PGN export confirmed the edited variation and identical text for the neighboring game.
+
+## 0.9.0 Stockfish analysis
+
+- The Board runs the bundled Stockfish 19 as a UCI child process. The Analysis dock displays one to eight principal variations, depth, and nodes per second. The evaluation bar displays the live or saved position score from White’s perspective.
+- **Analyze Game and Save** scores each position on the main line and compares the recorded move with the best move at the chosen depth. It saves PGN evaluations and move-quality NAGs as a single undoable edit. Reanalysis replaces Homebase’s prior marks. Cancellation and a change to the game during analysis leave the database untouched.
+- Release measurements on the 16-thread Windows workstation used two Stockfish threads. The median of three process runs was 466 ms to publish the first three starting-position PVs, 90 ms to publish three PVs after advancing one move, and 4.49 s to analyze 84 positions at depth 12 in game 101 of the 228,707-game Super Cuba fixture. Batch timing covers engine startup, best-move searches, and searches restricted to the recorded move where needed.
+- Debug and Release passed all six checks with real Stockfish and Polyglot binaries. Headless Release passed all three checks. `build/installer/HomebaseSetup-0.9.0.exe` upgraded `D:\Homebase` and includes the pinned engine, license, source, and matching NNUE network. In the Start-launched app, the bundled engine updated three PVs and the evaluation bar after a move. At depth 14, full-game analysis saved five evaluations and the blunder NAG in the checkmate fixture. PGN export preserved the existing comment, variation, and neighboring game.
+
+## 0.10.0 Engine tournaments and Board layout
+
+- **Engine Tournaments** runs paired round robins with bundled fastchess 1.8.3-alpha and local UCI engines. The window shows games as they start and finish, plus standings by points. Completed games enter Clipbase in batches without switching the active window. A run folder preserves the completed PGN, original PGN, structured events, and log. Stopping fastchess ends its engine children and retains complete PGN records.
+- The Board has a left Explorer dock with clickable nested variations. Notation opens wider on the right. Analysis and Annotations share the lower part of the same sidebar, returning the full central height to the board. The docks remain resizable.
+- A Release benchmark ran six paired games among three Stockfish 19 instances on the 16-thread Windows workstation, using two concurrent games at `0.25+0.02`. Across three runs, the median first-result time was 2.69 s, the median first Clipbase import followed the first result by 244 ms, and the median time to import all six was 10.16 s.
+- Debug and Release passed all six checks, including a three-engine tournament and a stopped run with completed games. Headless Release passed all three checks. The app smoke check verifies that the restored tournament window keeps the results readable at 1,024 × 680.
+- The Start-launched app completed a four-game tournament at `10+0.1`. Clipbase received the first result while the Board stayed active, and all four games appeared at completion. On the Board, the Explorer jumped to `1...Nf6` in a nested variation, and the Analysis tab displayed three live Stockfish lines and updated the evaluation bar.
+- `build/installer/HomebaseSetup-0.10.0.exe` upgraded `D:\Homebase`. The installed app passed the native smoke check without the Qt SDK, and the installed fastchess executable matched the pinned upstream binary.
+
+## 0.11.0 Syzygy tablebases
+
+- The Board’s **Syzygy** tab shows the result of each legal move for the side to move. Probing uses local files and the position clock. Positions with more than seven pieces or remaining castling rights are outside coverage. A row is unavailable when its outcome requires missing files.
+- **Manage Tablebases** uses a chosen local folder. It shows file status and sizes, selects the files reachable from the current material after captures and promotions, and offers downloads, refresh, and deletion. The downloader publishes files only after size and SHA-256 verification. Cancelling keeps files already verified.
+- Release measured a 136.9 ms median to open a folder of 12 files and score 23 moves in `KQvK` after clearing the probe cache, over seven runs on the 16-thread Windows workstation. With files mapped, the medians over 1,001 runs were 0.053 ms for `KQvK` and 0.006 ms for the one-move `KRvK` position.
+- Debug and Release passed all six checks with real local Syzygy files in a Unicode folder and a live HTTPS download. The tests checked 50-move outcomes, underpromotion, losing replies, missing data, checksum rejection, and cancellation. Headless Release passed all three checks.
+- `build/installer/HomebaseSetup-0.11.0.exe` upgraded `D:\Homebase` and passed the native smoke check without the Qt SDK. The Start-launched Board downloaded both `KQvK` files through the installed Schannel plugin, scored all 23 legal moves, showed a losing reply after `Qb1`, and returned to the initial position with Undo. The two verified files remain in Homebase's default tablebase folder.
+
+## 0.12.0 Opening tree and position search
+
+- The Board's **Opening Tree** tab shows the moves played from the current position in the active database or Clipbase, with results and White's score. **Play Move** follows or adds the move on the Board. **Show Games** opens the matching games in the Games tab, where the quick filters and sorting apply within them. A game opened from that list starts at the position. `ocdb-cli position` prints the same statistics for a FEN.
+- Search covers main lines, includes transpositions, and counts a game once at its first visit. A session index of position signatures narrows the search, and each candidate is replayed to confirm it. The index is not saved. Sources above 4,194,304 games exceed its 256 MB limit and are replayed directly.
+- Replay during a scan reuses its board and reads only the setup tags, and stops when the remaining pieces or home-rank pawns rule out the target. On the 12.8-million-game source this reduced opening searches from 16–19 s to about 2 s.
+
+Release measurements on the 16-thread Windows workstation, with warm caches and medians of three runs. The two larger sources repeat the 228,707-game Super Cuba database 16 and 56 times.
+
+| Workload | 228,707 games | 3.66 million games | 12.8 million games |
+| --- | ---: | ---: | ---: |
+| Build the index | 0.21 s | 3.50 s | over the limit |
+| Search the starting position | 43 ms | 0.53 s | 1.92 s |
+| Search 1.e4 c5 (25% of games) | 32 ms | 0.31 s | 2.12 s |
+| Search the Najdorf after 5...a6 | 20 ms | 0.17 s | 2.37 s |
+| Search a position in 24 of 228,707 games | 14 ms | 0.11 s | 2.05 s |
+
+A rook ending, which the early stop does not help, took 0.24 s at 3.66 million games and 7.3 s at 12.8 million in single runs.
+
+For 400 positions sampled from the Super Cuba database, the searches before and after the replay change returned identical games and statistics, and each result included the sampled game. pgn-extract 26-05 found the same number of games for five positions in the exported PGN, and its result totals differed only by the games that ended in the position.
+
+Debug and Release passed all six checks, and headless Release passed all three.
+
+`HomebaseSetup.exe` in the project root upgraded `D:\Homebase` to 0.12.0. The installed app passed its native smoke check without the Qt SDK on `PATH`, which follows a move in the tree and opens the matching games, and it launched from Start. The Opening Tree layout was checked in offscreen renders of the Release build with the Super Cuba database.
+
+Phase 6 has exact search, the opening tree and session caching. Saving the index with the database is the remaining part. Phase 7 follows with the pgn-extract and Ordo integrations. The PGN source workspace described in `docs/architecture.md` has no phase yet.

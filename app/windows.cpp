@@ -1,30 +1,54 @@
 #include "windows.hpp"
 
 #include "book_pane.hpp"
+#include "board_annotations.hpp"
+#include "board_analysis_pane.hpp"
+#include "board_explorer.hpp"
+#include "opening_tree_pane.hpp"
+#include "board_syzygy_pane.hpp"
+#include "chessboard_widget.hpp"
+#include "tournament_panes.hpp"
+#include "catalog_pane.hpp"
+#include "game_preview_pane.hpp"
 
+#include <ocdb/game_preview_view_model.hpp>
+#include <ocdb/board_analysis_view_model.hpp>
+#include <ocdb/board_syzygy_view_model.hpp>
+#include <ocdb/tournament_view_model.hpp>
 #include <ocdb/game_table_model.hpp>
 
 #include <titania/docking.hpp>
 
 #include <DockManager.h>
+#include <DockAreaWidget.h>
 #include <DockWidget.h>
 
+#include <QDir>
+#include <QFileDialog>
+#include <QFileInfo>
 #include <QHeaderView>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QKeySequence>
 #include <QLineEdit>
 #include <QLocale>
 #include <QMainWindow>
 #include <QMenu>
 #include <QMenuBar>
+#include <QMessageBox>
+#include <QPalette>
 #include <QRegularExpressionValidator>
 #include <QSettings>
 #include <QSpinBox>
+#include <QSplitter>
 #include <QStandardItemModel>
+#include <QStatusBar>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QTabWidget>
 #include <QTableView>
+#include <QTimer>
+#include <QToolButton>
 #include <QTreeView>
 #include <QVBoxLayout>
 
@@ -60,8 +84,19 @@ ads::CDockWidget* dock(ads::CDockManager& manager, const char* name, const QStri
 {
     auto* panel = new ads::CDockWidget(&manager, title);
     panel->setObjectName(QString::fromLatin1(name));
-    panel->setWidget(content);
+    content->setBackgroundRole(QPalette::Base);
+    content->setAutoFillBackground(true);
+    panel->setWidget(content, ads::CDockWidget::ForceNoScrollArea);
     return panel;
+}
+
+void sizeThreePaneLayout(ads::CDockManager& manager, ads::CDockAreaWidget* side, const QList<int>& sizes)
+{
+    auto* splitter = qobject_cast<QSplitter*>(side->parentWidget());
+    if (!splitter || splitter->count() != sizes.size()) return;
+    // ADS normally gives all window resize changes to the central pane.
+    for (int pane = 0; pane < splitter->count(); ++pane) splitter->setStretchFactor(pane, 1);
+    manager.setSplitterSizes(side, sizes);
 }
 
 QWidget* jobPanel(ocdb::WorkspaceViewModel& viewModel)
@@ -119,21 +154,123 @@ QWidget* jobPanel(ocdb::WorkspaceViewModel& viewModel)
     return widget;
 }
 
-void buildDatabases(ads::CDockManager& manager, ocdb::WorkspaceViewModel& viewModel)
+void buildDatabases(ads::CDockManager& manager, QMainWindow& window, ocdb::WorkspaceViewModel& viewModel)
 {
     auto* databases = emptyTable({
         QObject::tr("Name"), QObject::tr("Games"), QObject::tr("Size"), QObject::tr("Modified"), QObject::tr("Format")
     });
+    auto* headers = databases->header();
+    headers->setSectionResizeMode(QHeaderView::Interactive);
+    headers->setSectionResizeMode(0, QHeaderView::Stretch);
+    headers->resizeSection(1, 96);
+    headers->resizeSection(2, 96);
+    headers->resizeSection(3, 128);
+    headers->resizeSection(4, 84);
     auto* model = static_cast<QStandardItemModel*>(databases->model());
     auto* count = new QStandardItem(QLocale().toString(viewModel.clipbaseGames()));
     model->appendRow({new QStandardItem(QObject::tr("Clipbase")), count, new QStandardItem, new QStandardItem,
         new QStandardItem(QObject::tr("Session"))});
+    const auto insertDatabase = [model](int row, const QString& path, const QString& games) {
+        auto* name = new QStandardItem(QFileInfo(path).fileName());
+        name->setData(path, Qt::UserRole);
+        name->setToolTip(QDir::toNativeSeparators(path));
+        model->insertRow(row, {name, new QStandardItem(games), new QStandardItem, new QStandardItem,
+            new QStandardItem(QObject::tr("OCDB"))});
+    };
+    const auto key = QStringLiteral("databases/recent");
+    const auto recent = QSettings().value(key).toStringList();
+    for (const auto& path : recent) insertDatabase(model->rowCount(), path, {});
     databases->setEditTriggers(QAbstractItemView::NoEditTriggers);
     databases->setSelectionBehavior(QAbstractItemView::SelectRows);
+    const auto selectedPath = [=] {
+        const auto row = databases->currentIndex().row();
+        return row > 0 ? model->index(row, 0).data(Qt::UserRole).toString() : QString{};
+    };
+    const auto rowFor = [model](const QString& path) {
+        for (int row = 1; row < model->rowCount(); ++row) {
+            if (model->index(row, 0).data(Qt::UserRole).toString().compare(path, Qt::CaseInsensitive) == 0) return row;
+        }
+        return -1;
+    };
+    const auto persist = [model, key] {
+        QStringList paths;
+        for (int row = 1; row < model->rowCount(); ++row) paths.push_back(model->index(row, 0).data(Qt::UserRole).toString());
+        QSettings().setValue(key, paths);
+    };
+    const auto forget = [model, rowFor, persist](const QString& path) {
+        if (const auto row = rowFor(path); row > 0) {
+            model->removeRow(row);
+            persist();
+        }
+    };
     QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::clipbaseChanged, databases,
         [count](quint64 games) { count->setText(QLocale().toString(games)); });
-    QObject::connect(databases, &QTreeView::activated, &viewModel, &ocdb::WorkspaceViewModel::showClipbase);
-    manager.setCentralWidget(dock(manager, "databases", QObject::tr("Databases"), databases));
+    QObject::connect(databases, &QTreeView::activated, databases, [=, &viewModel](const QModelIndex& cell) {
+        const auto path = model->index(cell.row(), 0).data(Qt::UserRole).toString();
+        if (path.isEmpty()) viewModel.showClipbase();
+        else viewModel.openGameDatabase(path);
+    });
+    QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::databaseReady, databases,
+        [=](const QString& directory, quint64 games) {
+            const auto path = QDir::cleanPath(QFileInfo(directory).absoluteFilePath());
+            if (const auto row = rowFor(path); row > 0) model->removeRow(row);
+            insertDatabase(1, path, QLocale().toString(games));
+            constexpr int maximumRecent = 12;
+            if (model->rowCount() > maximumRecent + 1) model->removeRow(maximumRecent + 1);
+            persist();
+        });
+    QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::databaseRemoved, databases, forget);
+
+    auto* pane = new QWidget;
+    auto* layout = new QVBoxLayout(pane);
+    layout->setContentsMargins(12, 12, 12, 12);
+    layout->setSpacing(8);
+    auto* actions = new QHBoxLayout;
+    const auto addButton = [&](const QString& id) {
+        auto* button = new QToolButton(pane);
+        button->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        button->setDefaultAction(window.findChild<QAction*>(id));
+        actions->addWidget(button);
+    };
+    for (const auto& id : {QStringLiteral("openDatabase"), QStringLiteral("importPgn")}) {
+        addButton(id);
+    }
+    actions->addStretch();
+    auto* removeAction = window.findChild<QAction*>(QStringLiteral("forgetDatabase"));
+    auto* deleteAction = window.findChild<QAction*>(QStringLiteral("deleteDatabase"));
+    addButton(QStringLiteral("forgetDatabase"));
+    addButton(QStringLiteral("deleteDatabase"));
+    const auto busy = std::make_shared<bool>(false);
+    const auto refresh = [=, &viewModel] {
+        const bool saved = !selectedPath().isEmpty();
+        removeAction->setEnabled(saved && !viewModel.importing());
+        deleteAction->setEnabled(saved && !*busy && !viewModel.importing());
+    };
+    QObject::connect(databases->selectionModel(), &QItemSelectionModel::currentChanged, pane, refresh);
+    QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::importingChanged, pane, refresh);
+    QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::gameTableBusy, pane, [busy, refresh](bool active) {
+        *busy = active;
+        refresh();
+    });
+    QObject::connect(removeAction, &QAction::triggered, pane, [=] { forget(selectedPath()); });
+    QObject::connect(deleteAction, &QAction::triggered, pane, [=, &viewModel, &window] {
+        const auto path = selectedPath();
+        if (path.isEmpty()) return;
+        QMessageBox confirm(QMessageBox::Warning, QObject::tr("Delete Database?"),
+            QObject::tr("Move this database folder to the Recycle Bin?\n\n%1").arg(QDir::toNativeSeparators(path)),
+            QMessageBox::NoButton, &window);
+        confirm.setTextFormat(Qt::PlainText);
+        auto* move = confirm.addButton(QObject::tr("Delete Database"), QMessageBox::DestructiveRole);
+        auto* cancel = confirm.addButton(QMessageBox::Cancel);
+        confirm.setDefaultButton(cancel);
+        confirm.setEscapeButton(cancel);
+        confirm.exec();
+        if (confirm.clickedButton() == move) viewModel.deleteDatabase(path);
+    });
+    refresh();
+    layout->addLayout(actions);
+    layout->addWidget(databases, 1);
+    manager.setCentralWidget(dock(manager, "databases", QObject::tr("Databases"), pane));
     manager.addDockWidget(ads::LeftDockWidgetArea, dock(manager, "locations", QObject::tr("Locations"),
         emptyPanel(QObject::tr("No locations added"))));
     manager.addDockWidget(ads::BottomDockWidgetArea, dock(manager, "jobs", QObject::tr("Jobs"),
@@ -194,9 +331,12 @@ QWidget* gameTablePane(ocdb::WorkspaceViewModel& viewModel)
         int orderColumn = -1;
         bool descending = false;
         bool busy = false;
+        bool scoped = false;
     };
     const auto page = std::make_shared<Page>();
     auto* pane = new QWidget;
+    pane->setBackgroundRole(QPalette::Base);
+    pane->setAutoFillBackground(true);
     auto* layout = new QVBoxLayout(pane);
     auto* table = new QTableView(pane);
     table->setObjectName(QStringLiteral("gameTable"));
@@ -244,6 +384,10 @@ QWidget* gameTablePane(ocdb::WorkspaceViewModel& viewModel)
     auto* clear = new QPushButton(QObject::tr("Clear filters"), pane);
     filters->addWidget(apply);
     filters->addWidget(clear);
+    auto* scope = new QLabel(pane);
+    scope->setTextFormat(Qt::PlainText);
+    scope->setWordWrap(true);
+    scope->hide();
     auto* navigation = new QHBoxLayout;
     auto* previous = new QPushButton(QObject::tr("Previous page"), pane);
     auto* next = new QPushButton(QObject::tr("Next page"), pane);
@@ -260,6 +404,7 @@ QWidget* gameTablePane(ocdb::WorkspaceViewModel& viewModel)
     navigation->addWidget(previous);
     navigation->addWidget(next);
     layout->addLayout(toolbar);
+    layout->addWidget(scope);
     layout->addLayout(filters);
     layout->addWidget(table, 1);
     layout->addLayout(navigation);
@@ -268,7 +413,8 @@ QWidget* gameTablePane(ocdb::WorkspaceViewModel& viewModel)
         const bool available = !page->busy && page->sourceTotal > 0;
         for (auto* field : {player, event, year}) field->setEnabled(available);
         apply->setEnabled(available && year->hasAcceptableInput());
-        clear->setEnabled(available && (!player->text().isEmpty() || !event->text().isEmpty() || !year->text().isEmpty()));
+        clear->setEnabled(!page->busy && (page->scoped || (available &&
+            (!player->text().isEmpty() || !event->text().isEmpty() || !year->text().isEmpty()))));
     };
     const auto refreshNavigation = [=](bool busy) {
         page->busy = busy;
@@ -301,13 +447,17 @@ QWidget* gameTablePane(ocdb::WorkspaceViewModel& viewModel)
         player->clear();
         event->clear();
         year->clear();
-        viewModel.filterGameTable({}, {}, {});
+        viewModel.clearGameTableFilters();
     });
     QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::gameTableFilter, pane,
-        [=](const QString& playerText, const QString& eventText, const QString& yearText) {
+        [=](const QString& playerText, const QString& eventText, const QString& yearText, const QString& scopeText) {
             player->setText(playerText);
             event->setText(eventText);
             year->setText(yearText);
+            page->scoped = !scopeText.isEmpty();
+            scope->setText(scopeText.size() <= 180 ? scopeText : scopeText.left(179) + QChar(0x2026));
+            scope->setVisible(page->scoped);
+            refreshFilters();
         });
     QObject::connect(previous, &QPushButton::clicked, pane, [=, &viewModel] {
         viewModel.loadGameTablePage(page->first - pageSize);
@@ -373,33 +523,213 @@ QWidget* gameTablePane(ocdb::WorkspaceViewModel& viewModel)
     return pane;
 }
 
-void buildDatabase(ads::CDockManager& manager, ocdb::WorkspaceViewModel& viewModel)
+void buildDatabase(ads::CDockManager& manager, QMainWindow& window, ocdb::WorkspaceViewModel& viewModel)
 {
-    manager.setCentralWidget(dock(manager, "databaseContents", QObject::tr("Games"), gameTablePane(viewModel)));
+    using Section = ocdb::GameCatalogViewModel::Section;
+    auto* tabs = new QTabWidget;
+    tabs->setDocumentMode(true);
+    tabs->setObjectName(QStringLiteral("databaseTabs"));
+    auto* games = gameTablePane(viewModel);
+    auto* table = games->findChild<QTableView*>(QStringLiteral("gameTable"));
+    auto* nameTemplate = new QAction(QObject::tr("Export Name Template…"), &window);
+    nameTemplate->setObjectName(QStringLiteral("exportPlayerNames"));
+    auto* normalize = new QAction(QObject::tr("Normalize Player Names…"), &window);
+    normalize->setObjectName(QStringLiteral("normalizePlayerNames"));
+    auto* normalizeCustom = new QAction(QObject::tr("Normalize with Custom List…"), &window);
+    normalizeCustom->setObjectName(QStringLiteral("normalizeWithCustomList"));
+    const auto saveNameFile = [&window](const QString& title, const QString& filter, const QString& suffix) {
+        QFileDialog destination(&window, title, {}, filter);
+        destination.setAcceptMode(QFileDialog::AcceptSave);
+        destination.setDefaultSuffix(suffix);
+        destination.setOption(QFileDialog::DontConfirmOverwrite);
+        return destination.exec() == QDialog::Accepted ? destination.selectedFiles().value(0) : QString{};
+    };
+    QObject::connect(nameTemplate, &QAction::triggered, &window, [&, saveNameFile] {
+        const auto destination = saveNameFile(QObject::tr("Export Player Name Template"), QObject::tr("Tab-separated text (*.tsv)"),
+            QStringLiteral("tsv"));
+        if (!destination.isEmpty()) viewModel.writePlayerNameTemplate(destination);
+    });
+    const auto saveNormalizedDatabase = [saveNameFile] {
+        return saveNameFile(QObject::tr("Save Normalized Database Copy"), QObject::tr("Homebase databases (*.ocdb)"),
+            QStringLiteral("ocdb"));
+    };
+    QObject::connect(normalize, &QAction::triggered, &window, [&viewModel, saveNormalizedDatabase] {
+        const auto destination = saveNormalizedDatabase();
+        if (!destination.isEmpty()) viewModel.normalizePlayerNames(destination);
+    });
+    QObject::connect(normalizeCustom, &QAction::triggered, &window, [&window, &viewModel, saveNormalizedDatabase] {
+        const auto names = QFileDialog::getOpenFileName(&window, QObject::tr("Open Player Name List"), {},
+            QObject::tr("Player name lists (*.tsv *.bin)"));
+        if (names.isEmpty()) return;
+        const auto destination = saveNormalizedDatabase();
+        if (!destination.isEmpty()) viewModel.normalizePlayerNames(names, destination);
+    });
+    const auto playerActions = [=, &viewModel] {
+        const bool enabled = viewModel.canProcessPlayerNames();
+        nameTemplate->setEnabled(enabled);
+        normalize->setEnabled(enabled);
+        normalizeCustom->setEnabled(enabled);
+    };
+    QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::gameTableBusy, &window, playerActions);
+    QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::importingChanged, &window, playerActions);
+    playerActions();
+    tabs->addTab(games, QObject::tr("Games"));
+    tabs->addTab(ocdb::ui::makeCatalogPane(viewModel, Section::Players, nameTemplate, normalize), QObject::tr("Players"));
+    tabs->addTab(ocdb::ui::makeCatalogPane(viewModel, Section::Tournaments), QObject::tr("Tournaments"));
+    manager.setCentralWidget(dock(manager, "databaseContents", QObject::tr("Database"), tabs));
+
+    auto* preview = new QWidget;
+    auto* layout = new QVBoxLayout(preview);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+    const auto panes = ocdb::ui::makeGamePreviewPanes(viewModel.gamePreview(), QObject::tr("Select a game to preview"));
+    layout->addWidget(panes.board, 2);
+    layout->addWidget(panes.notation, 1);
+    auto* previewDock = dock(manager, "gamePreview", QObject::tr("Game Preview"), preview);
+    manager.addDockWidget(ads::RightDockWidgetArea, previewDock);
+
+    auto* delay = new QTimer(table);
+    delay->setSingleShot(true);
+    delay->setInterval(60);
+    const auto selectedRow = [=] { return tabs->currentIndex() == 0 && !previewDock->isClosed() ? table->currentIndex().row() : -1; };
+    const auto updatePreview = [=, &viewModel] {
+        delay->stop();
+        if (selectedRow() >= 0) delay->start();
+        else viewModel.previewGame(-1);
+    };
+    QObject::connect(delay, &QTimer::timeout, table, [=, &viewModel] { viewModel.previewGame(selectedRow()); });
+    QObject::connect(table->selectionModel(), &QItemSelectionModel::currentChanged, table, updatePreview);
+    QObject::connect(previewDock, &ads::CDockWidget::viewToggled, table, updatePreview);
+    const auto previewWasOpen = std::make_shared<bool>(true);
+    QObject::connect(tabs, &QTabWidget::currentChanged, tabs, [=, &viewModel](int tab) {
+        auto* toggle = previewDock->toggleViewAction();
+        if (tab == 0) {
+            toggle->setEnabled(true);
+            previewDock->toggleView(*previewWasOpen);
+        } else if (toggle->isEnabled()) {
+            *previewWasOpen = !previewDock->isClosed();
+            previewDock->toggleView(false);
+            toggle->setEnabled(false);
+        }
+        viewModel.catalog().setActive(tab != 0);
+        updatePreview();
+    });
+    QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::gameTableRequested, tabs, [tabs] { tabs->setCurrentIndex(0); });
+    QObject::connect(table, &QTableView::activated, table, [&viewModel](const QModelIndex& row) { viewModel.openGameOnBoard(row.row()); });
     manager.addDockWidget(ads::BottomDockWidgetArea, dock(manager, "jobs", QObject::tr("Jobs"), jobPanel(viewModel)));
 }
 
-void buildBoard(ads::CDockManager& manager)
+void buildBoard(ads::CDockManager& manager, QMainWindow& window, ocdb::WorkspaceViewModel& workspace)
 {
-    manager.setCentralWidget(dock(manager, "board", QObject::tr("Board"), emptyPanel(QObject::tr("No game open"))));
+    using Model = ocdb::GamePreviewViewModel;
+    auto& model = workspace.boardGame();
+    auto& status = *window.statusBar();
+    auto* file = window.menuBar()->actions().front()->menu();
+    auto* save = new QAction(QObject::tr("&Save Game"), &window);
+    save->setObjectName(QStringLiteral("saveBoardGame"));
+    save->setShortcuts(QKeySequence::Save);
+    file->insertAction(file->actions().front(), save);
+    QObject::connect(save, &QAction::triggered, &workspace, &ocdb::WorkspaceViewModel::saveBoardGame);
+
+    auto* edit = window.menuBar()->addMenu(QObject::tr("&Edit"));
+    auto* undo = edit->addAction(QObject::tr("Undo"));
+    auto* redo = edit->addAction(QObject::tr("Redo"));
+    undo->setShortcuts(QKeySequence::Undo);
+    redo->setShortcuts(QKeySequence::Redo);
+    QObject::connect(undo, &QAction::triggered, &model, &Model::undo);
+    QObject::connect(redo, &QAction::triggered, &model, &Model::redo);
+    const auto updateEdit = [&window, &model, save, undo, redo] {
+        save->setEnabled(model.modified() && !model.saving());
+        undo->setEnabled(model.canUndo());
+        redo->setEnabled(model.canRedo());
+        const auto caption = model.editorReady() ? model.title() : QObject::tr("Board");
+        window.setWindowTitle(QObject::tr("%1[*] — Homebase").arg(caption));
+        window.setWindowModified(model.modified());
+    };
+    QObject::connect(&model, &Model::editorChanged, &window, updateEdit);
+    QObject::connect(&model, &Model::gameChanged, &window, updateEdit);
+    QObject::connect(&model, &Model::saveStatus, &status, [&status](const QString& message) { status.showMessage(message, 10000); });
+    updateEdit();
+
+    auto* side = new QLabel(&status);
+    status.addWidget(side);
+    const auto panes = ocdb::ui::makeGamePreviewPanes(model, QObject::tr("No game open"), side);
+    auto* analysis = new ocdb::BoardAnalysisViewModel(model, &window);
+    QObject::connect(analysis, &ocdb::BoardAnalysisViewModel::saveRequested, &workspace, &ocdb::WorkspaceViewModel::saveBoardGame);
+    panes.chessboard->setEvaluationWidget(ocdb::ui::makeEvaluationBar(*analysis));
+    manager.setCentralWidget(dock(manager, "board", QObject::tr("Board"), panes.board));
+    auto* explorerArea = manager.addDockWidget(ads::LeftDockWidgetArea,
+        dock(manager, "explorer", QObject::tr("Explorer"), ocdb::ui::makeBoardExplorer(model)));
     auto* notation = new QTabWidget;
-    for (const auto& title : {QObject::tr("Text"), QObject::tr("Table"), QObject::tr("Tree"), QObject::tr("PGN")}) {
-        notation->addTab(emptyPanel(QObject::tr("No notation to display")), title);
-    }
-    manager.addDockWidget(ads::RightDockWidgetArea, dock(manager, "notation", QObject::tr("Notation"), notation));
-    manager.addDockWidget(ads::BottomDockWidgetArea, dock(manager, "analysis", QObject::tr("Analysis"),
-        emptyPanel(QObject::tr("No engine running"))));
+    notation->setDocumentMode(true);
+    notation->addTab(panes.notation, QObject::tr("Text"));
+    notation->addTab(ocdb::ui::makeBoardSurveyPane(model), QObject::tr("Survey"));
+    auto* treeMenu = new QMenu(QObject::tr("Opening &Tree"), &window);
+    treeMenu->setObjectName(QStringLiteral("openingTreeCommands"));
+    auto* treePane = ocdb::ui::makeOpeningTreePane(workspace.openingTree(), *treeMenu);
+    notation->addTab(treePane, QObject::tr("Opening Tree"));
+    auto* notationArea = manager.addDockWidget(ads::RightDockWidgetArea,
+        dock(manager, "notation", QObject::tr("Notation"), notation));
+    auto* showTree = treeMenu->addAction(QObject::tr("Show Opening Tree"));
+    showTree->setObjectName(QStringLiteral("showOpeningTree"));
+    QObject::connect(showTree, &QAction::triggered, notation, [=, &manager] {
+        auto* pane = manager.findDockWidget(QStringLiteral("notation"));
+        pane->toggleView(true);
+        pane->raise();
+        notation->setCurrentWidget(treePane);
+    });
+    auto* annotations = new QMenu(QObject::tr("&Annotations"), &window);
+    annotations->setObjectName(QStringLiteral("annotationCommands"));
+    auto* lower = manager.addDockWidget(ads::BottomDockWidgetArea, dock(manager, "annotations", QObject::tr("Annotations"),
+        ocdb::ui::makeBoardAnnotations(model, *annotations)), notationArea);
+    auto* engineMenu = new QMenu(QObject::tr("Ana&lysis"), &window);
+    engineMenu->setObjectName(QStringLiteral("analysisCommands"));
+    auto* analysisDock = dock(manager, "analysis", QObject::tr("Analysis"), ocdb::ui::makeBoardAnalysisPane(*analysis, *engineMenu));
+    manager.addDockWidget(ads::CenterDockWidgetArea, analysisDock, lower);
+    auto* syzygy = new ocdb::BoardSyzygyViewModel(model, &window);
+    auto* syzygyDock = dock(manager, "syzygy", QObject::tr("Syzygy"), ocdb::ui::makeBoardSyzygyPane(*syzygy, *engineMenu, window));
+    manager.addDockWidget(ads::CenterDockWidgetArea, syzygyDock, lower);
+    QObject::connect(syzygyDock, &ads::CDockWidget::visibilityChanged, syzygy, &ocdb::BoardSyzygyViewModel::setActive);
+    lower->setCurrentDockWidget(analysisDock);
+    QObject::connect(analysis, &ocdb::BoardAnalysisViewModel::changed, analysisDock, [analysis, analysisDock, wasLive = false]() mutable {
+        if (analysis->live() && !wasLive) analysisDock->raise();
+        wasLive = analysis->live();
+    });
+    QTimer::singleShot(0, &manager, [&manager, notationArea, explorerArea] {
+        const int width = manager.width();
+        const int explorer = std::clamp(width / 8, 150, 280);
+        const int notation = std::clamp(width * 33 / 100, 350, 750);
+        sizeThreePaneLayout(manager, explorerArea, {explorer, std::max(220, width - explorer - notation), notation});
+        const auto vertical = manager.splitterSizes(notationArea);
+        if (vertical.size() == 2) {
+            const int height = vertical[0] + vertical[1];
+            manager.setSplitterSizes(notationArea, {height * 57 / 100, height * 43 / 100});
+        }
+    });
 }
 
-void buildEngineTournaments(ads::CDockManager& manager)
+void buildEngineTournaments(ads::CDockManager& manager, QMainWindow& window, ocdb::WorkspaceViewModel& workspace)
 {
-    manager.setCentralWidget(dock(manager, "tournaments", QObject::tr("Tournaments"), emptyTable({
-        QObject::tr("Name"), QObject::tr("Format"), QObject::tr("Games"), QObject::tr("Status")
-    })));
-    manager.addDockWidget(ads::RightDockWidgetArea, dock(manager, "standings", QObject::tr("Standings"),
-        emptyTable({QObject::tr("Engine"), QObject::tr("Games"), QObject::tr("Score")})));
-    manager.addDockWidget(ads::BottomDockWidgetArea, dock(manager, "eventLog", QObject::tr("Event Log"),
-        emptyPanel(QObject::tr("No tournament selected"))));
+    auto* model = new ocdb::TournamentViewModel(workspace, &window);
+    auto* commands = new QMenu(QObject::tr("&Tournament"), &window);
+    commands->setObjectName(QStringLiteral("tournamentCommands"));
+    const auto panes = ocdb::ui::makeTournamentPanes(*model, workspace, *commands);
+    auto* results = dock(manager, "tournamentResults", QObject::tr("Results"), panes.results);
+    auto* settings = dock(manager, "tournamentSetup", QObject::tr("Setup"), panes.setup);
+    auto* standings = dock(manager, "standings", QObject::tr("Standings"), panes.standings);
+    panes.setup->setMinimumWidth(panes.setup->minimumSizeHint().width());
+    panes.results->setMinimumWidth(320);
+    for (auto* panel : {settings, results, standings})
+        panel->setMinimumSizeHintMode(ads::CDockWidget::MinimumSizeHintFromContentMinimumSize);
+    manager.setCentralWidget(results);
+    auto* setup = manager.addDockWidget(ads::LeftDockWidgetArea, settings);
+    manager.addDockWidget(ads::RightDockWidgetArea, standings);
+    QTimer::singleShot(0, &manager, [&manager, setup] {
+        const int width = manager.width();
+        const int left = std::clamp(width / 3, 370, 570);
+        const int right = std::clamp(width / 4, 280, 430);
+        sizeThreePaneLayout(manager, setup, {left, std::max(320, width - left - right), right});
+    });
 }
 
 }
@@ -408,21 +738,20 @@ void ocdb::ui::buildWindow(QMainWindow& window, WorkspaceViewModel::Window kind,
 {
     auto* manager = new ads::CDockManager(&window);
     window.setCentralWidget(manager);
-    titania::styleDockManager(*manager);
 
     using Window = WorkspaceViewModel::Window;
     switch (kind) {
     case Window::Databases:
-        buildDatabases(*manager, viewModel);
+        buildDatabases(*manager, window, viewModel);
         break;
     case Window::Database:
-        buildDatabase(*manager, viewModel);
+        buildDatabase(*manager, window, viewModel);
         break;
     case Window::Board:
-        buildBoard(*manager);
+        buildBoard(*manager, window, viewModel);
         break;
     case Window::EngineTournaments:
-        buildEngineTournaments(*manager);
+        buildEngineTournaments(*manager, window, viewModel);
         break;
     case Window::OpeningBooks: {
         const auto books = makeBookPanes(&window);
@@ -431,6 +760,7 @@ void ocdb::ui::buildWindow(QMainWindow& window, WorkspaceViewModel::Window kind,
         break;
     }
     }
+    titania::styleDockManager(*manager);
 
     auto* viewMenu = window.menuBar()->addMenu(QObject::tr("&View"));
     viewMenu->setObjectName(QStringLiteral("dockViews"));
@@ -439,5 +769,48 @@ void ocdb::ui::buildWindow(QMainWindow& window, WorkspaceViewModel::Window kind,
         if (panel != manager->centralWidget()) {
             viewMenu->addAction(panel->toggleViewAction());
         }
+    }
+    if (kind == Window::Database) {
+        auto* games = window.menuBar()->addMenu(QObject::tr("&Games"));
+        auto* open = games->addAction(QObject::tr("Open on Board"));
+        auto* table = window.findChild<QTableView*>(QStringLiteral("gameTable"));
+        auto* tabs = window.findChild<QTabWidget*>(QStringLiteral("databaseTabs"));
+        const auto refresh = [=] { open->setEnabled(tabs->currentIndex() == 0 && table->currentIndex().isValid()); };
+        QObject::connect(tabs, &QTabWidget::currentChanged, open, refresh);
+        QObject::connect(table->selectionModel(), &QItemSelectionModel::currentChanged, open, refresh);
+        QObject::connect(table->model(), &QAbstractItemModel::modelReset, open, refresh);
+        QObject::connect(open, &QAction::triggered, table, [table, &viewModel] { viewModel.openGameOnBoard(table->currentIndex().row()); });
+        refresh();
+    } else if (kind == Window::Board) {
+        auto& model = viewModel.boardGame();
+        auto* game = window.menuBar()->addMenu(QObject::tr("&Game"));
+        auto* first = game->addAction(QObject::tr("First"), QKeySequence(Qt::Key_Home), &model, &GamePreviewViewModel::first);
+        auto* back = game->addAction(QObject::tr("Back"), QKeySequence(Qt::Key_Left), &model, &GamePreviewViewModel::previous);
+        auto* next = game->addAction(QObject::tr("Next"), QKeySequence(Qt::Key_Right), &model, &GamePreviewViewModel::next);
+        auto* last = game->addAction(QObject::tr("Last"), QKeySequence(Qt::Key_End), &model, &GamePreviewViewModel::last);
+        auto* returnToGame = game->addAction(QObject::tr("Return to Main Line"), &model, &GamePreviewViewModel::returnToGame);
+        game->addSeparator();
+        auto* promote = game->addAction(QObject::tr("Promote Variation"), &model, &GamePreviewViewModel::promoteVariation);
+        auto* demote = game->addAction(QObject::tr("Demote Main Line"), &model, &GamePreviewViewModel::demoteVariation);
+        auto* remove = game->addAction(QObject::tr("Delete Line from Here"), &model, &GamePreviewViewModel::deleteLine);
+        const auto refresh = [=, &model] {
+            first->setEnabled(model.ply() > 0);
+            back->setEnabled(first->isEnabled());
+            next->setEnabled(model.ply() + 1 < model.moves().size());
+            last->setEnabled(next->isEnabled());
+            returnToGame->setEnabled(model.analyzing());
+            promote->setEnabled(model.canPromote());
+            demote->setEnabled(model.canDemote());
+            remove->setEnabled(model.editorReady() && model.ply() > 0 && !model.saving());
+        };
+        QObject::connect(&model, &GamePreviewViewModel::gameChanged, game, refresh);
+        QObject::connect(&model, &GamePreviewViewModel::positionChanged, game, refresh);
+        QObject::connect(&model, &GamePreviewViewModel::editorChanged, game, refresh);
+        window.menuBar()->addMenu(window.findChild<QMenu*>(QStringLiteral("annotationCommands")));
+        window.menuBar()->addMenu(window.findChild<QMenu*>(QStringLiteral("analysisCommands")));
+        window.menuBar()->addMenu(window.findChild<QMenu*>(QStringLiteral("openingTreeCommands")));
+        refresh();
+    } else if (kind == Window::EngineTournaments) {
+        window.menuBar()->addMenu(window.findChild<QMenu*>(QStringLiteral("tournamentCommands")));
     }
 }

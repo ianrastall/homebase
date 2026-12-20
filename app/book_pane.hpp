@@ -1,6 +1,7 @@
 #pragma once
 
 class QWidget;
+namespace ocdb { class GamePreviewViewModel; }
 
 namespace ocdb::ui {
 
@@ -10,5 +11,6 @@ struct BookPanes {
 };
 
 BookPanes makeBookPanes(QWidget* owner);
+QWidget* makeBoardSurveyPane(GamePreviewViewModel& game);
 
 }

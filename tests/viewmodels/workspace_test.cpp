@@ -1,10 +1,15 @@
 #include <ocdb/workspace_view_model.hpp>
 #include <ocdb/book_view_model.hpp>
+#include <ocdb/game_catalog_view_model.hpp>
+#include <ocdb/game_preview_view_model.hpp>
+#include <ocdb/opening_tree_view_model.hpp>
 #include <ocdb/polyglot_process.hpp>
 
 #include <QCoreApplication>
+#include <QAbstractItemModel>
 #include <QEventLoop>
 #include <QFile>
+#include <QFileInfo>
 #include <QTemporaryDir>
 #include <QTimer>
 
@@ -161,11 +166,21 @@ TEST_CASE("Workspace imports a PGN off the GUI thread and reports the result")
     REQUIRE(rows.size() == 1);
     CHECK(rows.front().front() == QStringLiteral("Higher rated"));
 
+    bool openedGamesTab = false;
+    QObject::connect(&model, &ocdb::WorkspaceViewModel::gameTableRequested, &loop, [&] { openedGamesTab = true; });
     model.importToClipbase(pgnPath, ocdb::WorkspaceViewModel::PgnTextEncoding::utf8);
     loop.exec();
     REQUIRE(model.clipbaseGames() == 4);
-    CHECK(title == QStringLiteral("Café.ocdb"));
-    model.loadGameTablePage(0);
+    if (title != QStringLiteral("Clipbase") || rows.size() != 4) loop.exec();
+    REQUIRE(pageError.isEmpty());
+    CHECK(openedGamesTab);
+    CHECK(title == QStringLiteral("Clipbase"));
+    REQUIRE(rows.size() == 4);
+
+    model.openGameDatabase(databasePath);
+    loop.exec();
+    REQUIRE(title == QStringLiteral("Café.ocdb"));
+    model.filterGameTable(QStringLiteral("Higher"), {}, {});
     loop.exec();
     REQUIRE(pageError.isEmpty());
     REQUIRE(rows.size() == 1);
@@ -190,4 +205,427 @@ TEST_CASE("Workspace imports a PGN off the GUI thread and reports the result")
     REQUIRE(pageError.isEmpty());
     CHECK(title == QStringLiteral("Clipbase"));
     CHECK(rows.size() == 4);
+}
+
+TEST_CASE("Normalize Player Names uses the bundled list and opens a new database")
+{
+    QTemporaryDir directory;
+    REQUIRE(directory.isValid());
+    QFile pgn(directory.filePath(QStringLiteral("source.pgn")));
+    REQUIRE(pgn.open(QIODevice::WriteOnly));
+    REQUIRE(pgn.write("[White \"Magnus Carlsen\"]\n[Black \"Homebase Test Opponent\"]\n\n1. e4 *\n") > 0);
+    pgn.close();
+
+    const auto await = [](QEventLoop& loop) {
+        QTimer timeout;
+        timeout.setSingleShot(true);
+        QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+        timeout.start(10000);
+        loop.exec();
+        REQUIRE(timeout.isActive());
+    };
+    QEventLoop pages;
+    QEventLoop jobs;
+    ocdb::WorkspaceViewModel model;
+    QList<QStringList> rows;
+    QString pageError;
+    QObject::connect(&model, &ocdb::WorkspaceViewModel::gameTablePageReady, &pages,
+        [&](quint64, const QList<QStringList>& result, const QString& error) {
+            rows = result;
+            pageError = error;
+            pages.quit();
+        });
+    model.importToClipbase(pgn.fileName(), ocdb::WorkspaceViewModel::PgnTextEncoding::utf8);
+    await(pages);
+    REQUIRE(pageError.isEmpty());
+    REQUIRE(rows.size() == 1);
+    REQUIRE(rows.front().front() == QStringLiteral("Magnus Carlsen"));
+
+    bool ok = false;
+    QString message;
+    QObject::connect(&model, &ocdb::WorkspaceViewModel::clipbaseOutputFinished, &jobs,
+        [&](bool success, const QString& status) { ok = success; message = status; jobs.quit(); });
+    const auto normalized = directory.filePath(QStringLiteral("Normalized.ocdb"));
+    model.normalizePlayerNames(normalized);
+    await(jobs);
+    INFO(message.toStdString());
+    REQUIRE(ok);
+    await(pages);
+    REQUIRE(pageError.isEmpty());
+    REQUIRE(rows.size() == 1);
+    const auto columns = ocdb::WorkspaceViewModel::gameTableColumns();
+    const auto black = std::ranges::find(columns, QStringLiteral("Black"), &ocdb::GameTableColumn::tag);
+    REQUIRE(black != columns.end());
+    CHECK(rows.front().front() == QStringLiteral("Carlsen, Magnus"));
+    CHECK(rows.front().value(black - columns.begin()) == QStringLiteral("Homebase Test Opponent"));
+    CHECK(QFileInfo::exists(normalized + QStringLiteral("/games.idx")));
+
+    model.showClipbase();
+    await(pages);
+    REQUIRE(pageError.isEmpty());
+    REQUIRE(rows.size() == 1);
+    CHECK(rows.front().front() == QStringLiteral("Magnus Carlsen"));
+}
+
+TEST_CASE("Board navigates and edits variations and can undo after saving")
+{
+    QTemporaryDir area;
+    REQUIRE(area.isValid());
+    QFile pgn(area.filePath(QStringLiteral("variation.pgn")));
+    REQUIRE(pgn.open(QIODevice::WriteOnly));
+    REQUIRE(pgn.write("[White \"Board player\"]\n1.e4 (1.d4 {Queen pawn} d5 (1...Nf6 $10)) e5 *\n\n"
+        "[White \"Second game\"]\n1.c4 *\n") > 0);
+    pgn.close();
+
+    const auto await = [](QEventLoop& loop) {
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+        timer.start(10000);
+        loop.exec();
+        REQUIRE(timer.isActive());
+    };
+    ocdb::WorkspaceViewModel workspace;
+    auto& board = workspace.boardGame();
+    QEventLoop page;
+    QObject::connect(&workspace, &ocdb::WorkspaceViewModel::gameTablePageReady, &page, &QEventLoop::quit);
+    workspace.importToClipbase(pgn.fileName(), ocdb::WorkspaceViewModel::PgnTextEncoding::utf8);
+    await(page);
+
+    QEventLoop position;
+    QObject::connect(&board, &ocdb::GamePreviewViewModel::gameChanged, &position, [&] {
+        if (board.editorReady()) position.quit();
+    });
+    workspace.openGameOnBoard(0);
+    await(position);
+    REQUIRE(board.continuations().size() == 2);
+    CHECK_FALSE(board.modified());
+    const auto alternatives = board.sideVariations(0);
+    REQUIRE(alternatives.size() == 1);
+    const auto nested = board.sideVariations(alternatives.front().id);
+    REQUIRE(nested.size() == 1);
+    board.openVariation(nested.front().id);
+    CHECK(board.activeVariationPath() == QList<quint64>{0, alternatives.front().id, nested.front().id});
+    CHECK(board.moves().value(board.ply()) == QStringLiteral("1... Nf6"));
+    board.openVariation(0);
+    board.chooseContinuation(1);
+    REQUIRE(board.annotations().size() == 1);
+    CHECK(board.annotations().front().text == QStringLiteral("Queen pawn"));
+    CHECK(board.canPromote());
+    REQUIRE_FALSE(board.setComment(0, QStringLiteral("Broken } comment")));
+    REQUIRE(board.setComment(0, QStringLiteral("Queen's pawn")));
+    board.setNag(-1, 1);
+    REQUIRE(board.annotations().size() == 2);
+    board.undo();
+    REQUIRE(board.annotations().size() == 1);
+    board.redo();
+    CHECK(board.annotations().back().nag == 1);
+    board.promoteVariation();
+    CHECK_FALSE(board.analyzing());
+    CHECK(board.canDemote());
+    board.demoteVariation();
+    CHECK(board.analyzing());
+    board.undo();
+    CHECK_FALSE(board.analyzing());
+
+    board.chooseContinuation(1);
+    CHECK(board.moves().value(board.ply()) == QStringLiteral("1... Nf6"));
+    CHECK(board.annotations().front().nag == 10);
+    board.deleteLine();
+    CHECK(board.continuations().size() == 1);
+    board.undo();
+    CHECK(board.moves().value(board.ply()) == QStringLiteral("1... Nf6"));
+    using Move = ocdb::GamePreviewViewModel::MoveResult;
+    CHECK(board.playMove(10, 26) == Move::played);
+    CHECK(board.moves().value(board.ply()) == QStringLiteral("2. c4"));
+
+    bool replacementRequested = false;
+    QObject::connect(&workspace, &ocdb::WorkspaceViewModel::boardReplacementRequested, &page, [&] {
+        replacementRequested = true;
+        workspace.resolveBoardReplacement(false);
+    });
+    workspace.openGameOnBoard(1);
+    CHECK(replacementRequested);
+    CHECK(board.title().startsWith(QStringLiteral("Board player")));
+
+    QEventLoop save;
+    QObject::connect(&board, &ocdb::GamePreviewViewModel::gameSaved, &save, &QEventLoop::quit);
+    workspace.saveBoardGame();
+    REQUIRE(board.saving());
+    await(save);
+    CHECK_FALSE(board.modified());
+    board.undo();
+    CHECK(board.modified());
+    board.redo();
+    CHECK_FALSE(board.modified());
+    await(page);
+
+    board.clear();
+    workspace.openGameOnBoard(0);
+    await(position);
+    CHECK(board.moves().value(1) == QStringLiteral("1. d4"));
+    board.next();
+    CHECK(board.annotations().front().text == QStringLiteral("Queen's pawn"));
+    board.chooseContinuation(1);
+    board.next();
+    CHECK(board.moves().value(board.ply()) == QStringLiteral("2. c4"));
+}
+
+TEST_CASE("Catalog drill-down opens the exact games and previews follow the visible rows")
+{
+    using Model = ocdb::WorkspaceViewModel;
+    using Section = ocdb::GameCatalogViewModel::Section;
+    QTemporaryDir area;
+    REQUIRE(area.isValid());
+    QFile pgn(area.filePath(QStringLiteral("phase3.pgn")));
+    REQUIRE(pgn.open(QIODevice::WriteOnly));
+    REQUIRE(pgn.write("[Event \"Spring Open\"]\n[Site \"Boston\"]\n[Date \"2024.04.19\"]\n"
+        "[White \"Ada\"]\n[Black \"Milo\"]\n1.e4 e5 *\n\n"
+        "[Event \"Spring Open\"]\n[Site \"Chicago\"]\n[Date \"2024.04.19\"]\n"
+        "[White \"Ada Junior\"]\n[Black \"Milo\"]\n1.d4 d5 *\n\n"
+        "[Event \"Spring Open\"]\n[Site \"Boston\"]\n[Date \"2024.04.21\"]\n"
+        "[White \"Milo\"]\n[Black \"Ada\"]\n1.c4 *\n") > 0);
+    pgn.close();
+
+    const auto await = [](QEventLoop& loop) {
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+        timer.start(5000);
+        loop.exec();
+        REQUIRE(timer.isActive());
+    };
+    Model workspace;
+    auto& catalog = workspace.catalog();
+    QEventLoop pages;
+    QList<QStringList> rows;
+    QString error;
+    QObject::connect(&workspace, &Model::gameTablePageReady, &pages,
+        [&](quint64, const QList<QStringList>& result, const QString& message) { rows = result; error = message; pages.quit(); });
+    workspace.importToClipbase(pgn.fileName(), Model::PgnTextEncoding::utf8);
+    await(pages);
+    REQUIRE(error.isEmpty());
+    REQUIRE(rows.size() == 3);
+    CHECK_FALSE(catalog.ready());
+
+    QEventLoop summaries;
+    QObject::connect(&catalog, &ocdb::GameCatalogViewModel::stateChanged, &summaries, [&] {
+        if (!catalog.busy()) summaries.quit();
+    });
+    catalog.setActive(true);
+    REQUIRE(catalog.busy());
+    catalog.cancel();
+    REQUIRE_FALSE(catalog.ready());
+    catalog.load();
+    await(summaries);
+    REQUIRE(catalog.ready());
+    CHECK(catalog.model(Section::Players)->rowCount() == 3);
+    CHECK(catalog.model(Section::Tournaments)->rowCount() == 2);
+
+    catalog.search(Section::Players, QStringLiteral("aDA"));
+    await(summaries);
+    auto* players = catalog.model(Section::Players);
+    REQUIRE(players->rowCount() == 2);
+    CHECK(players->data(players->index(0, 0)).toString() == QStringLiteral("Ada"));
+    catalog.showGames(Section::Players, 0);
+    await(pages);
+    REQUIRE(error.isEmpty());
+    REQUIRE(rows.size() == 2);
+    CHECK(rows.at(1).at(2) == QStringLiteral("Ada"));
+
+    auto& preview = workspace.gamePreview();
+    QEventLoop selected;
+    QObject::connect(&preview, &ocdb::GamePreviewViewModel::gameChanged, &selected, [&] {
+        if (preview.position()) selected.quit();
+    });
+    workspace.previewGame(0);
+    workspace.previewGame(1);
+    await(selected);
+    CHECK(preview.title() == QStringLiteral("Milo – Ada"));
+    REQUIRE(preview.moves().size() == 2);
+    preview.next();
+    REQUIRE(preview.position());
+    CHECK(preview.position()->pieces.at(26) == 'P');
+
+    QEventLoop board;
+    auto& boardGame = workspace.boardGame();
+    QObject::connect(&boardGame, &ocdb::GamePreviewViewModel::gameChanged, &board, [&] {
+        if (boardGame.position()) board.quit();
+    });
+    workspace.openGameOnBoard(0);
+    await(board);
+    CHECK(boardGame.title() == QStringLiteral("Ada – Milo"));
+    CHECK(preview.ply() == 1);
+    CHECK(boardGame.playMove(12, 36) == ocdb::GamePreviewViewModel::MoveResult::illegal);
+    CHECK(boardGame.playMove(11, 27) == ocdb::GamePreviewViewModel::MoveResult::played);
+    REQUIRE(boardGame.analyzing());
+    CHECK(boardGame.moves().back() == QStringLiteral("1. d4"));
+    CHECK(boardGame.position()->pieces.at(27) == 'P');
+    boardGame.returnToGame();
+    REQUIRE_FALSE(boardGame.analyzing());
+    CHECK(boardGame.moves().at(1) == QStringLiteral("1. e4"));
+
+    catalog.search(Section::Tournaments, QStringLiteral("chicago"));
+    await(summaries);
+    REQUIRE(catalog.model(Section::Tournaments)->rowCount() == 1);
+    catalog.showGames(Section::Tournaments, 0);
+    await(pages);
+    REQUIRE(error.isEmpty());
+    REQUIRE(rows.size() == 1);
+    CHECK(rows.front().front() == QStringLiteral("Ada Junior"));
+    CHECK_FALSE(preview.position());
+    CHECK(boardGame.position());
+
+    workspace.clearGameTableFilters();
+    await(pages);
+    CHECK(rows.size() == 3);
+}
+
+TEST_CASE("Deleting the open database switches to Clipbase and recycles the saved folder")
+{
+    using Model = ocdb::WorkspaceViewModel;
+    QTemporaryDir area(QStringLiteral("homebase-trash-test-XXXXXX"));
+    REQUIRE(area.isValid());
+    QFile pgn(area.filePath(QStringLiteral("scratch.pgn")));
+    REQUIRE(pgn.open(QIODevice::WriteOnly));
+    REQUIRE(pgn.write("[White \"Disposable\"]\n1.e4 *\n") > 0);
+    pgn.close();
+    const auto database = area.filePath(QStringLiteral("discard.ocdb"));
+    const auto await = [](QEventLoop& loop) {
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+        timer.start(5000);
+        loop.exec();
+        REQUIRE(timer.isActive());
+    };
+    Model workspace;
+    QEventLoop imported;
+    bool ok = false;
+    QObject::connect(&workspace, &Model::importFinished, &imported, [&](bool success, const QString&) { ok = success; imported.quit(); });
+    workspace.importPgn(pgn.fileName(), database, Model::PgnTextEncoding::utf8);
+    await(imported);
+    REQUIRE(ok);
+
+    QEventLoop finished;
+    QString error;
+    QString removed;
+    QObject::connect(&workspace, &Model::clipbaseOutputFinished, &finished,
+        [&](bool success, const QString& message) { ok = success; error = message; finished.quit(); });
+    QObject::connect(&workspace, &Model::databaseRemoved, &finished, [&](const QString& path) { removed = path; });
+    workspace.deleteDatabase(area.path());
+    await(finished);
+    CHECK_FALSE(ok);
+    CHECK(QFile::exists(pgn.fileName()));
+    CHECK(removed.isEmpty());
+
+    if (!QFile::supportsMoveToTrash()) SKIP("The test volume has no Recycle Bin support.");
+    QEventLoop page;
+    QString title;
+    QString pageError;
+    QObject::connect(&workspace, &Model::gameTableSource, &page, [&](const QString& name, quint64) { title = name; });
+    QObject::connect(&workspace, &Model::gameTablePageReady, &page,
+        [&](quint64, const QList<QStringList>&, const QString& message) { pageError = message; page.quit(); });
+    workspace.openGameDatabase(database);
+    await(page);
+    REQUIRE(pageError.isEmpty());
+    REQUIRE(title == QStringLiteral("discard.ocdb"));
+
+    workspace.deleteDatabase(database);
+    await(finished);
+    INFO(error.toStdString());
+    CHECK(ok);
+    CHECK_FALSE(QFile::exists(database));
+    CHECK(removed == QFileInfo(database).absoluteFilePath());
+    if (title != QStringLiteral("Clipbase") && pageError.isEmpty()) await(page);
+    CHECK(pageError.isEmpty());
+    CHECK(title == QStringLiteral("Clipbase"));
+}
+
+TEST_CASE("Opening Tree follows the Board, shows matching Clipbase games and invalidates saved positions")
+{
+    using Workspace = ocdb::WorkspaceViewModel;
+    QTemporaryDir directory;
+    REQUIRE(directory.isValid());
+    QFile pgn(directory.filePath(QStringLiteral("tree.pgn")));
+    REQUIRE(pgn.open(QIODevice::WriteOnly));
+    REQUIRE(pgn.write("[White \"Alice\"]\n1.e4 c5 1-0\n\n[White \"Bob\"]\n1.e4 e5 0-1\n\n[White \"Eve\"]\n1.d4 *\n") > 0);
+    pgn.close();
+    Workspace workspace;
+    auto& board = workspace.boardGame();
+    auto& tree = workspace.openingTree();
+    int pages = 0;
+    int gameCount = 0;
+    QString failure;
+    QObject::connect(&workspace, &Workspace::gameTablePageReady, &workspace,
+        [&](quint64, const QList<QStringList>& rows, const QString& error) {
+            ++pages;
+            gameCount = static_cast<int>(rows.size());
+            failure = error;
+        });
+    const auto waitFor = [&](auto done) {
+        QEventLoop loop;
+        QTimer check;
+        QObject::connect(&check, &QTimer::timeout, &loop, [&] { if (done()) loop.quit(); });
+        check.start(10);
+        QTimer::singleShot(10000, &loop, &QEventLoop::quit);
+        if (!done()) loop.exec();
+        INFO(tree.status().toStdString());
+        REQUIRE(done());
+        REQUIRE(failure.isEmpty());
+    };
+    workspace.importToClipbase(pgn.fileName(), Workspace::PgnTextEncoding::utf8);
+    waitFor([&] { return pages == 1; });
+    workspace.openGameOnBoard(0);
+    waitFor([&] { return board.editorReady(); });
+    CHECK_FALSE(tree.busy());
+    tree.setActive(true);
+    REQUIRE(tree.busy());
+    tree.cancel();
+    CHECK_FALSE(tree.ready());
+    CHECK_FALSE(tree.busy());
+    tree.refresh();
+    waitFor([&] { return tree.ready(); });
+    CHECK(tree.matches() == 3);
+    REQUIRE(tree.rows().size() == 2);
+    CHECK(tree.rows()[0][0] == QStringLiteral("e4"));
+    CHECK(tree.rows()[1][2] == QStringLiteral("—"));
+    tree.play(0);
+    CHECK(board.ply() == 1);
+    CHECK_FALSE(board.modified());
+    waitFor([&] { return tree.ready(); });
+    CHECK(tree.matches() == 2);
+    tree.showGames();
+    waitFor([&] { return pages == 2; });
+    CHECK(gameCount == 2);
+    workspace.previewGame(1);
+    waitFor([&] { return workspace.gamePreview().position() != nullptr; });
+    CHECK(workspace.gamePreview().ply() == 1);
+    workspace.openGameOnBoard(1);
+    waitFor([&] { return board.editorReady(); });
+    CHECK(board.ply() == 1);
+    workspace.openGameOnBoard(0);
+    waitFor([&] { return board.editorReady(); });
+    CHECK(board.ply() == 1);
+    workspace.filterGameTable(QStringLiteral("Alice"), {}, {});
+    waitFor([&] { return pages == 3; });
+    CHECK(gameCount == 1);
+    workspace.clearGameTableFilters();
+    waitFor([&] { return pages == 4; });
+    CHECK(gameCount == 3);
+    board.first();
+    CHECK(tree.ready()); // Cache hit.
+    tree.play(1);
+    REQUIRE(board.modified());
+    board.promoteVariation();
+    workspace.saveBoardGame();
+    waitFor([&] { return pages >= 5 && !board.saving() && tree.ready(); });
+    CHECK(tree.matches() == 2);
+    board.first();
+    waitFor([&] { return tree.ready(); });
+    CHECK(tree.rows().at(0).at(0) == QStringLiteral("d4"));
+    tree.setActive(false);
+    board.next();
+    CHECK_FALSE(tree.busy());
+    CHECK_FALSE(tree.ready());
 }

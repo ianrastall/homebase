@@ -6,7 +6,7 @@ Homebase is a free, open-source desktop workspace for chess databases, game anal
 
 Run `HomebaseSetup.exe` on 64-bit Windows 10 (version 1809 or later) or Windows 11. Setup installs for the current user, in `D:\Homebase` when drive D exists and otherwise in `%LOCALAPPDATA%\Programs\Homebase`, and creates a **Homebase** Start-menu shortcut. Upgrades keep the existing folder and your settings. Open that shortcut to launch the app. To keep it on the taskbar, right-click the running Homebase icon and choose **Pin to taskbar**.
 
-In **Databases**, choose **File → Import PGN** and select a file. The Jobs panel displays the number of games processed, bytes read, and import rate. Each successful import adds games to the session **Clipbase**. You can browse the games there, then choose **File → Save Clipbase as Database** for an `.ocdb` copy or **Export Clipbase as PGN**. Clipbase itself is temporary and closes with Homebase. **Import PGN with Encoding** lets you select a specific encoding when needed.
+In **Databases**, select **Import PGN** and choose a `.pgn` file. The Jobs panel displays the games processed, bytes read, and import rate. Each successful import adds games to the session **Clipbase** and opens its Games tab on the newest page. Choose **File → Save Clipbase as Database** for an `.ocdb` copy or **Export Clipbase as PGN**. Clipbase itself is temporary and closes with Homebase. **Import PGN with Encoding** lets you select a specific encoding when needed.
 
 The CLI can import directly into a named database and reopen it for PGN export.
 
@@ -19,11 +19,75 @@ Use `--latin1` for ISO-8859-1 PGNs or `--mixed-encoding` for archives that combi
 
 ## Browse and sort games
 
-Use **File → Open Database** and select the existing `.ocdb` folder. Use **File → Show Clipbase** to return to the session's imported games.
+Select **Open Database** and choose an `.ocdb` folder. Databases you open or save appear in the Databases window for quick reopening. Use **File → Show Clipbase** to return to the session's imported games. You can also pass the `.ocdb` folder path to `OpenChessDb.exe` when launching it.
+
+Select a saved database in **Databases**. **Remove from List** removes its recent entry. **Delete Database** asks for confirmation and moves the entire `.ocdb` folder to the Windows Recycle Bin.
 
 In the **Games** pane, enter a player name, an event name, or a four-digit year and select **Apply filters**. A player can match either color. Names match by substring without regard to case, and a game must match every field you fill in. Select **Clear filters** to see all games again.
 
 Click a column header to sort every game in the current results. Click it again to reverse the order. Elo, ply counts, and round numbers sort numerically, and empty values stay at the bottom. Filters and sorts run in the background and can be cancelled. Use the page number to jump within the results.
+
+Open **Players** to see game counts, scores as White and Black, Elo ranges, and first and last game dates. Open **Tournaments** to browse event editions, sites, dates, and round counts. Search the list and choose **Show games** to open the games for the selected row. A tournament edition uses the PGN `EventDate` when available and the game year otherwise.
+
+Select a row in **Games** to replay its main line in **Game Preview**. Double-click a game or choose **Games → Open on Board** to edit it on the larger board. Click moves in the inline notation or use the navigation buttons to step through the selected line. At a branch, choose a move from **Continuations**. **Return to Main Line** takes you back to the main line at the fork. The Board status bar shows whose turn it is. Press **F11** to toggle fullscreen.
+
+Drag a piece to enter a legal move. Playing a recorded continuation follows that line. Playing a new move adds a variation or extends the current line. Use the **Game** menu to promote a variation, demote the main continuation at a fork, or delete the line from the selected move. Use **Annotations** to add, edit, and remove comments and numeric annotation glyphs (NAGs). **Edit** provides Undo and Redo.
+
+The **Explorer** lists the main line and nested variations. Select a line to jump to its first position. The wider **Notation** dock shares the right sidebar with **Analysis** and **Annotations**. Drag the dock dividers to resize them, and use **View** to reopen a closed dock.
+
+Choose **File → Save Game** or press **Ctrl+S** to save edits to the open game in its database or Clipbase batch. To keep Clipbase edits after exiting Homebase, save Clipbase as a database or export it as PGN. Back up the entire `.ocdb` folder, including its `edits` subfolder. Homebase versions before 0.8.0 read the original game records in folders with saved edits. Export PGN from 0.8.0 or later to exchange the edited games.
+
+In the Board's **Survey** tab, choose **Open Book** to see the moves and weights from a Polyglot book at the current standard-chess position. After moving the board to a different position, select **Use Board Position** to look it up. **Export PGN Survey** saves the book lines from the position shown in the tab.
+
+## Opening tree
+
+Open the Board's **Opening Tree** tab, or choose **Opening Tree → Show Opening Tree**, to see what was played from the Board's position in the active database or Clipbase. Each move shows its number of games, White's score, and the wins, draws, losses and unfinished games. The tree counts every game in the database, including games hidden by the table filters. It follows the Board as you move.
+
+Double-click a move or select **Play Move** to play it on the Board. **Show Games** lists the games that reached the position in the Database window, where you can filter and sort them further. Opening one of them starts the Board at that position. **Copy Move Statistics** in the menu copies the table as tab-separated text.
+
+The search covers the main line of each game and counts a game once, at its first visit. Games that reach the position by another move order are included. Castling rights, en passant and the side to move must match. Homebase indexes the positions when you first open the tab for a database, and again after you save an edited game. The index lasts for the session. The CLI prints the same statistics for a FEN.
+
+```powershell
+ocdb-cli position games.ocdb "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"
+```
+
+## Stockfish analysis
+
+On the Board, select **Start Stockfish** in **Analysis**. **Lines** sets how many principal variations Stockfish displays. The lines follow the position and variation on the Board. Both the table and the evaluation bar use White’s perspective. The installer includes Stockfish 19. **Analysis → Choose Stockfish** selects a different local executable.
+
+Set **Depth**, then select **Analyze Game and Save** to analyze the starting position and every move on the main line. Homebase writes the evaluations as PGN `[%eval …]` comments and adds move-quality NAGs for moves that lose at least 0.60, 1.20, or 2.50 pawns against Stockfish’s best move at that depth. Existing comments and manually assigned quality NAGs are preserved. Rerunning analysis replaces previous Homebase evaluations and quality NAGs. Undo treats the analysis as one edit. Cancel discards the pending analysis.
+
+## Syzygy tablebases
+
+Open the Board’s **Syzygy** tab to see each legal move and its result for the side to move. Syzygy supports up to seven pieces with no castling rights. It uses the position’s half-move clock, and shows **Unavailable** for moves that need more files. Double-click a move to play it on the Board.
+
+Open **Analysis → Manage Tablebases…** to choose a folder containing `.rtbw` and `.rtbz` files, refresh the list, or delete selected files. To download for the current position, use **For This Position**, click **Select Missing**, then **Download Selected**. This includes files for material reachable by capture or promotion. Filters for three through seven pieces let you choose specific files and show the download size before you start.
+
+Running a probe uses local files. Downloads come from the Lichess mirror and must match the published sizes and SHA-256 hashes. Cancelling keeps the files already verified. The default folder is in Homebase’s local application data and persists across upgrades. [Lichess Syzygy mirror](https://tablebase.lichess.ovh/tables/standard/)
+
+## Engine tournaments
+
+Open **Window → Engine Tournaments** or press **Ctrl+4**. Add UCI executables and edit their names in the engine table. Set the time per side, increment per move, rounds per pairing, and concurrency. **Start Tournament** runs a round robin, with each pairing playing both colors each round. The installer includes fastchess, and the initial setup uses two instances of the bundled Stockfish.
+
+The Games table shows games as they start and finish. Standings show wins, draws, losses, and points. Each completed PGN imports automatically into Clipbase while the tournament runs. **Stop Tournament** stops the engines and preserves completed games. **Open Run Folder** shows `completed.pgn`, the original fastchess PGN, the event stream, and the process log. Use a Windows-compatible engine path if fastchess cannot launch an executable from its current location.
+
+## Normalize player names
+
+In **Players** or **Tools**, select **Normalize Player Names** and choose where to save the new `.ocdb` database. Homebase automatically uses the bundled Scid spelling list to update matching White and Black tags in the current database or Clipbase. It opens the new copy when the job completes and preserves the original.
+
+For custom corrections, use **Export Name Template** to save the distinct recorded names as UTF-8 tab-separated text. Fill in the name parts for the aliases you want to change. A particle goes before the family name, and the given name and suffix follow it. Leave all four parts blank to keep the recorded spelling. Both lists match aliases exactly.
+
+```tsv
+alias	family	given	particle	suffix
+King, M.L.	King	Martin Luther		Jr.
+```
+
+Select **Tools → Normalize with Custom List** and choose the edited TSV or a packed `.bin`. The CLI can compile a TSV for repeated use.
+
+```powershell
+ocdb-cli pack-player-names names.tsv names.bin
+ocdb-cli normalize-player-names games.ocdb names.bin normalized.ocdb
+```
 
 **Columns** shows or hides fields and remembers your choices. The default columns include players, Elos, result, ply count, ECO, opening, variation, event, site, date, and round. Optional columns include tournament board, Chess960 starting position number, federations, FIDE IDs, teams, time control, and termination. Ply counts come from the PGN tag when present, or from the stored main line. Chess960 positions use the 0–959 numbering when the starting array can be identified.
 
@@ -47,6 +111,6 @@ ctest --preset windows-msvc-release
 
 Use `windows-msvc-debug` for the Debug build. `build\<preset>\bin` holds the app, the docking DLL, the CLI, the C ABI DLL and the tests. The suite covers the Qt-free core, the C ABI from a C caller, the CLI, the view models, an offscreen desktop smoke test, and the Titania style check.
 
-`.\installer\build.ps1` writes `build\installer\HomebaseSetup.exe` after a Release build, with the Qt and MSVC runtimes and license notices. `.\installer\test.ps1` installs it into a temporary folder, checks the Start shortcut and application ID, runs the installed app and CLI without the Qt SDK, and uninstalls; it refuses to run while Homebase is installed.
+`.\installer\build.ps1` writes `HomebaseSetup.exe` to the project root after a Release build and keeps a copy in `build\installer`. Setup includes the Qt and MSVC runtimes and license notices. `.\installer\test.ps1` installs it into a temporary folder, checks the Start shortcut and application ID, runs the installed app and CLI without the Qt SDK, and uninstalls; it refuses to run while Homebase is installed.
 
 See [architecture](docs/architecture.md), [handoff](HANDOFF.md), and [third-party dependencies](THIRD_PARTY.md). Homebase source is licensed under [GPL-3.0-only](LICENSE).

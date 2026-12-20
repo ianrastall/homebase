@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(OpenChessDb VERSION 0.5.0 LANGUAGES C CXX)
+project(OpenChessDb VERSION 0.12.0 LANGUAGES C CXX)
 
 # titania-ui at a pinned tag from GitHub. Set FETCHCONTENT_SOURCE_DIR_TITANIA_UI in a
 # user preset to build against a working copy instead. SOURCE_SUBDIR only populates it here, so the
@@ -8,12 +8,12 @@ include(FetchContent)
 set(TITANIA_UI_REPOSITORY "https://github.com/ianrastall/titania-ui.git" CACHE STRING "titania-ui Git repository")
 FetchContent_Declare(titania_ui
     GIT_REPOSITORY "${TITANIA_UI_REPOSITORY}"
-    GIT_TAG v0.2.0
+    GIT_TAG v0.4.0
     SOURCE_SUBDIR cmake
 )
 FetchContent_MakeAvailable(titania_ui)
 include("${titania_ui_SOURCE_DIR}/cmake/TitaniaBuild.cmake")
-titania_configure_project(QT_COMPONENTS Svg)
+titania_configure_project(QT_COMPONENTS Svg Network)
 include(CTest)
 
 add_subdirectory(core)

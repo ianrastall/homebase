@@ -1,6 +1,7 @@
 #include "book_pane.hpp"
 
 #include <ocdb/book_view_model.hpp>
+#include <ocdb/game_preview_view_model.hpp>
 #include <ocdb/polyglot_process.hpp>
 #include <ocdb/tool_locations.hpp>
 
@@ -32,6 +33,22 @@ struct State {
     bool querying = false;
     bool building = false;
 };
+
+void showBookMoves(QStandardItemModel& rows, const QList<ocdb::BookMoveRow>& moves, bool showLearn)
+{
+    rows.removeRows(0, rows.rowCount());
+    const QLocale locale;
+    const auto total = std::accumulate(moves.begin(), moves.end(), quint64{0},
+        [](quint64 value, const ocdb::BookMoveRow& move) { return value + move.weight; });
+    for (const auto& move : moves) {
+        auto* item = new QStandardItem(move.san);
+        item->setData(move.nextFen, Qt::UserRole);
+        const auto share = total == 0 ? QString{} : locale.toString(100.0 * move.weight / static_cast<double>(total), 'f', 1) + '%';
+        QList row{item, new QStandardItem(locale.toString(move.weight)), new QStandardItem(share)};
+        if (showLearn) row.push_back(new QStandardItem(locale.toString(move.learn)));
+        rows.appendRow(row);
+    }
+}
 
 QPushButton* addButton(QBoxLayout& layout, const QString& text)
 {
@@ -175,17 +192,8 @@ ocdb::ui::BookPanes ocdb::ui::makeBookPanes(QWidget* owner)
             name->setText(QFileInfo(path).fileName());
             name->setToolTip(path);
             fen->setText(current);
-            rows->removeRows(0, rows->rowCount());
             const QLocale locale;
-            const auto total = std::accumulate(moves.begin(), moves.end(), quint64{0},
-                [](quint64 value, const BookMoveRow& move) { return value + move.weight; });
-            for (const auto& move : moves) {
-                auto* item = new QStandardItem(move.san);
-                item->setData(move.nextFen, Qt::UserRole);
-                const auto share = total == 0 ? QString{} : locale.toString(100.0 * move.weight / static_cast<double>(total), 'f', 1) + '%';
-                rows->appendRow({item, new QStandardItem(locale.toString(move.weight)), new QStandardItem(share),
-                    new QStandardItem(locale.toString(move.learn))});
-            }
+            showBookMoves(*rows, moves, true);
             details->setText(moves.isEmpty() ? QObject::tr("No book moves for this position. %1 book entries.").arg(locale.toString(entries))
                 : QObject::tr("%1 moves from this position · %2 book entries").arg(locale.toString(moves.size()), locale.toString(entries)));
             refresh();
@@ -247,4 +255,102 @@ ocdb::ui::BookPanes ocdb::ui::makeBookPanes(QWidget* owner)
     });
     refresh();
     return {browser, tools};
+}
+
+QWidget* ocdb::ui::makeBoardSurveyPane(GamePreviewViewModel& game)
+{
+    struct SurveyState {
+        QString path;
+        QString fen;
+        bool busy = false;
+        bool exporting = false;
+    };
+    auto* pane = new QWidget;
+    pane->setObjectName(QStringLiteral("boardSurvey"));
+    auto* book = new BookViewModel(pane);
+    const auto state = std::make_shared<SurveyState>();
+    auto* layout = new QVBoxLayout(pane);
+    layout->setContentsMargins(12, 12, 12, 12);
+    auto* commands = new QHBoxLayout;
+    auto* open = addButton(*commands, QObject::tr("Open Book…"));
+    auto* useBoard = addButton(*commands, QObject::tr("Use Board Position"));
+    commands->addStretch();
+    layout->addLayout(commands);
+    auto* position = new QLabel(pane);
+    position->setTextFormat(Qt::PlainText);
+    position->setWordWrap(true);
+    layout->addWidget(position);
+
+    auto* table = new QTableView(pane);
+    auto* rows = new QStandardItemModel(table);
+    rows->setHorizontalHeaderLabels({QObject::tr("Move"), QObject::tr("Weight"), QObject::tr("Share")});
+    table->setModel(rows);
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setAlternatingRowColors(true);
+    table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    layout->addWidget(table, 1);
+
+    auto* exportLine = new QHBoxLayout;
+    auto* depth = new QSpinBox(pane);
+    depth->setRange(1, 40);
+    depth->setValue(12);
+    auto* depthLabel = new QLabel(QObject::tr("Depth (plies)"), pane);
+    depthLabel->setBuddy(depth);
+    exportLine->addWidget(depthLabel);
+    exportLine->addWidget(depth);
+    auto* save = addButton(*exportLine, QObject::tr("Export PGN Survey…"));
+    auto* cancel = addButton(*exportLine, QObject::tr("Cancel Export"));
+    exportLine->addStretch();
+    layout->addLayout(exportLine);
+    auto* message = new QLabel(QObject::tr("Open a Polyglot book to survey the current position."), pane);
+    message->setTextFormat(Qt::PlainText);
+    message->setWordWrap(true);
+    layout->addWidget(message);
+
+    const auto refresh = [=, &game] {
+        const bool supported = game.position() && !game.chess960();
+        const bool available = supported && !state->busy;
+        open->setEnabled(available);
+        open->setToolTip(game.chess960() ? QObject::tr("Polyglot surveys support standard chess.") : QString{});
+        useBoard->setEnabled(available && !state->path.isEmpty());
+        save->setEnabled(!state->busy && rows->rowCount() != 0);
+        cancel->setEnabled(state->exporting && state->busy);
+    };
+    const auto lookup = [=, &game](const QString& path) {
+        if (path.isEmpty() || !game.position() || game.chess960()) return;
+        state->path = path;
+        state->fen = QString::fromLatin1(game.position()->fen);
+        position->setText(QObject::tr("%1 · %2").arg(QFileInfo(path).fileName(), game.moves().at(game.ply())));
+        rows->removeRows(0, rows->rowCount());
+        message->setText(QObject::tr("Reading book moves…"));
+        book->lookup(path, state->fen);
+    };
+    QObject::connect(open, &QPushButton::clicked, pane, [=] {
+        lookup(QFileDialog::getOpenFileName(pane, QObject::tr("Open Polyglot Book"), {}, QObject::tr("Polyglot books (*.bin)")));
+    });
+    QObject::connect(useBoard, &QPushButton::clicked, pane, [=] { lookup(state->path); });
+    QObject::connect(&game, &GamePreviewViewModel::gameChanged, pane, refresh);
+    QObject::connect(book, &BookViewModel::busyChanged, pane, [=](bool busy) {
+        state->busy = busy;
+        if (!busy) state->exporting = false;
+        refresh();
+    });
+    QObject::connect(book, &BookViewModel::positionReady, pane,
+        [=](const QString&, const QString&, quint64, const QList<BookMoveRow>& moves) {
+            showBookMoves(*rows, moves, false);
+            message->setText(moves.isEmpty() ? QObject::tr("No book moves for this position.") : QString{});
+            refresh();
+        });
+    QObject::connect(book, &BookViewModel::finished, message, [=](bool, const QString& text) { message->setText(text); });
+    QObject::connect(save, &QPushButton::clicked, pane, [=] {
+        const auto file = outputPath(pane, QObject::tr("Export PGN Survey"), QObject::tr("PGN files (*.pgn)"), QStringLiteral("pgn"));
+        if (file.isEmpty()) return;
+        state->exporting = true;
+        message->setText(QObject::tr("Exporting the PGN survey…"));
+        book->exportSurvey(state->path, state->fen, file, static_cast<unsigned>(depth->value()));
+    });
+    QObject::connect(cancel, &QPushButton::clicked, book, &BookViewModel::cancel);
+    refresh();
+    return pane;
 }
