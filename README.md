@@ -45,9 +45,10 @@ Open the Board's **Opening Tree** tab, or choose **Opening Tree → Show Opening
 
 Double-click a move or select **Play Move** to play it on the Board. **Show Games** lists the games that reached the position in the Database window, where you can filter and sort them further. Opening one of them starts the Board at that position. **Copy Move Statistics** in the menu copies the table as tab-separated text.
 
-The search covers the main line of each game and counts a game once, at its first visit. Games that reach the position by another move order are included. Castling rights, en passant and the side to move must match. Homebase indexes the positions when you first open the tab for a database, and again after you save an edited game. The index lasts for the session. The CLI prints the same statistics for a FEN.
+The search covers the main line of each game and counts a game once, at its first visit. Games that reach the position by another move order are included. Castling rights, en passant and the side to move must match. Homebase indexes the positions when you first open the tab for a database of 16,384 games or more. It saves the index as `positions.idx` in the `.ocdb` folder, at 64 bytes per game, and reuses it from then on. Saved edits do not require a new index. You can delete the file at any time, and Homebase builds it again when needed. The CLI prints the same statistics for a FEN, and can build the index in advance.
 
 ```powershell
+ocdb-cli index-positions games.ocdb
 ocdb-cli position games.ocdb "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"
 ```
 

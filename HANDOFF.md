@@ -187,4 +187,27 @@ Debug and Release passed all six checks, and headless Release passed all three.
 
 `HomebaseSetup.exe` in the project root upgraded `D:\Homebase` to 0.12.0. The installed app passed its native smoke check without the Qt SDK on `PATH`, which follows a move in the tree and opens the matching games, and it launched from Start. The Opening Tree layout was checked in offscreen renders of the Release build with the Super Cuba database.
 
-Phase 6 has exact search, the opening tree and session caching. Saving the index with the database is the remaining part. Phase 7 follows with the pgn-extract and Ordo integrations. The PGN source workspace described in `docs/architecture.md` has no phase yet.
+## 0.13.0 Saved position index
+
+- The position index is saved as `positions.idx` in the database folder, at 64 bytes per game. The Opening Tree builds it once for a database of 16,384 games or more and opens it in later sessions. `ocdb-cli index-positions` builds it in advance, and `ocdb-cli position` uses it when present.
+- The index describes the base records, which never change. Searches replay edited games, so saving a game no longer rebuilds the index. A truncated index, or one from another database or format version, is rebuilt. When the folder cannot be written, the index stays in memory for the session.
+- The 4,194,304-game limit now applies only to an index held in memory.
+
+Release measurements on the 16-thread Windows workstation, with warm caches and medians of three runs. The larger databases repeat the Super Cuba records 16 and 56 times in one `.ocdb` folder. Searches list the saved index first, then a full replay without it.
+
+| Workload | 228,707 games | 3.66 million games | 12.8 million games |
+| --- | ---: | ---: | ---: |
+| Build and save the index | 0.80 s | 5.64 s | 19.0 s |
+| Open the saved index | 1.6 ms | 1.0 ms | 1.3 ms |
+| Index size | 15 MB | 234 MB | 820 MB |
+| Search the starting position | 49 / 42 ms | 0.71 / 0.67 s | 2.44 / 1.97 s |
+| Search 1.e4 c5 | 35 / 46 ms | 0.50 / 0.67 s | 1.66 / 2.00 s |
+| Search the Najdorf after 5...a6 | 26 / 44 ms | 0.30 / 0.78 s | 1.02 / 2.28 s |
+| Search a position in 24 of 228,707 games | 23 / 42 ms | 0.22 / 0.70 s | 0.75 / 2.03 s |
+| Search a rook ending | 31 / 138 ms | 0.29 / 2.12 s | 1.03 / 6.05 s |
+
+Reading the index from disk added about 8 ms per search at 228,707 games and 45 ms at 3.66 million, compared with the same index in memory. Every search in the table and 400 positions sampled from the Super Cuba database returned the same games and statistics with and without the index.
+
+Debug and Release passed all six checks, and headless Release passed all three. `HomebaseSetup.exe` in the project root upgraded `D:\Homebase` to 0.13.0. With the Qt SDK off `PATH`, the installed CLI built and used an index for the Super Cuba database, the installed app passed its native smoke check, and it launched from Start.
+
+Phase 6 is complete. Phase 7 follows with the pgn-extract and Ordo integrations. The PGN source workspace described in `docs/architecture.md` has no phase yet.

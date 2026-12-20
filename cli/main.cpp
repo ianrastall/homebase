@@ -75,6 +75,7 @@ int run(std::span<const path> args)
                   << "  ocdb-cli import <input.pgn|-> <database.ocdb> [--latin1|--mixed-encoding]\n"
                   << "  ocdb-cli export <database.ocdb> [output.pgn|-]\n"
                   << "  ocdb-cli position <database.ocdb> \"<FEN>\" [--chess960]\n"
+                  << "  ocdb-cli index-positions <database.ocdb>\n"
                   << "  ocdb-cli export-player-names <database.ocdb> <names.tsv>\n"
                   << "  ocdb-cli pack-player-names <names.tsv> <names.bin>\n"
                   << "  ocdb-cli normalize-player-names <database.ocdb> <names.tsv|names.bin> <output.ocdb>\n"
@@ -102,7 +103,9 @@ int run(std::span<const path> args)
     if (args[0] == "position" && (args.size() == 3 || (args.size() == 4 && args[3] == "--chess960"))) {
         const auto source = chesscore::open_game_source(args[1]);
         if (!source) throw std::runtime_error(source.error());
-        const auto tree = chesscore::search_position(std::span(&*source, 1), {args[2].string(), args.size() == 4});
+        const auto sources = std::span(&*source, 1);
+        const auto tree = chesscore::search_position(sources, {args[2].string(), args.size() == 4},
+            chesscore::PositionIndex::open(sources).get());
         if (!tree) throw std::runtime_error(tree.error());
         std::cout << "SAN\tUCI\tGames\tWhite\tDraws\tBlack\tUnfinished\n";
         for (const auto& move : tree->moves) {
@@ -110,6 +113,15 @@ int run(std::span<const path> args)
                       << move.draws << '\t' << move.black << '\t' << move.unfinished << '\n';
         }
         std::cerr << tree->matches.size() << " games matched. " << tree->ended << " ended here.\n";
+        return 0;
+    }
+    if (args[0] == "index-positions" && args.size() == 2) {
+        const auto source = chesscore::open_game_source(args[1]);
+        if (!source) throw std::runtime_error(source.error());
+        const auto index = chesscore::PositionIndex::build(std::span(&*source, 1), {}, {}, 1);
+        if (!index) throw std::runtime_error(index.error());
+        if (source->games != 0 && !(*index)->saved()) throw std::runtime_error("cannot save the position index in the database folder");
+        std::cerr << "Indexed the positions of " << source->games << " games.\n";
         return 0;
     }
     if (args[0] == "pack-player-names" && args.size() == 3) {

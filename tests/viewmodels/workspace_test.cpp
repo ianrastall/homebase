@@ -5,8 +5,13 @@
 #include <ocdb/opening_tree_view_model.hpp>
 #include <ocdb/polyglot_process.hpp>
 
+#include <chesscore/database.hpp>
+#include <chesscore/opening_tree.hpp>
+
 #include <QCoreApplication>
 #include <QAbstractItemModel>
+#include <QDateTime>
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
@@ -17,6 +22,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <sstream>
 #include <vector>
 
 int main(int argc, char* argv[])
@@ -628,4 +634,46 @@ TEST_CASE("Opening Tree follows the Board, shows matching Clipbase games and inv
     board.next();
     CHECK_FALSE(tree.busy());
     CHECK_FALSE(tree.ready());
+}
+
+TEST_CASE("Opening Tree saves its position index in the database and finds games edited afterwards")
+{
+    using Workspace = ocdb::WorkspaceViewModel;
+    QTemporaryDir directory;
+    REQUIRE(directory.isValid());
+    const auto database = directory.filePath(QStringLiteral("large.ocdb"));
+    std::string pgn;
+    for (std::uint64_t i = 0; i < chesscore::PositionIndex::min_source_games; ++i) pgn += "[Event \"A\"]\n1.e4 e5 1-0\n\n";
+    std::istringstream input(std::move(pgn));
+    REQUIRE(chesscore::import_pgn(input, std::filesystem::path(database.toStdWString())));
+    Workspace workspace;
+    auto& board = workspace.boardGame();
+    auto& tree = workspace.openingTree();
+    int pages = 0;
+    QObject::connect(&workspace, &Workspace::gameTablePageReady, &workspace,
+        [&](quint64, const QList<QStringList>&, const QString& error) { if (error.isEmpty()) ++pages; });
+    const auto waitFor = [&](auto done) {
+        QElapsedTimer timer;
+        timer.start();
+        while (!done() && timer.elapsed() < 20000) QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        INFO(tree.status().toStdString());
+        REQUIRE(done());
+    };
+    workspace.openGameDatabase(database);
+    waitFor([&] { return pages == 1; });
+    workspace.openGameOnBoard(0);
+    waitFor([&] { return board.editorReady(); });
+    tree.setActive(true);
+    waitFor([&] { return tree.ready(); });
+    CHECK(tree.matches() == chesscore::PositionIndex::min_source_games);
+    const QFileInfo index(database + QStringLiteral("/positions.idx"));
+    REQUIRE(index.exists());
+    const auto written = index.lastModified();
+    board.playMove(11, 27);
+    REQUIRE(board.modified());
+    board.promoteVariation();
+    workspace.saveBoardGame();
+    waitFor([&] { return !board.saving() && !board.modified() && tree.ready() && tree.matches() == 1; });
+    CHECK(QFileInfo(index.filePath()).lastModified() == written);
+    tree.setActive(false);
 }

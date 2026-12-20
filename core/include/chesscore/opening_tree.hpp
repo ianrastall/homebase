@@ -24,18 +24,38 @@ struct OpeningTree {
     std::uint32_t ended = 0;
 };
 
-// A session snapshot. Invalidate it after any source change, including saved edits.
+// Position signatures that let a search skip most games. They describe the base records, which never
+// change, and are saved in each database folder as positions.idx. Searches always replay edited games.
 class PositionIndex {
 public:
-    [[nodiscard]] static std::expected<std::shared_ptr<const PositionIndex>, std::string> build(
-        std::span<const GameSource> sources, std::stop_token stop = {}, const SortObserver& observer = {});
+    // Smaller sources are quick to replay and get no index.
+    static constexpr std::uint64_t min_source_games = 16'384;
 
-    [[nodiscard]] bool candidate(std::size_t row, std::uint64_t key) const;
+    // Opens the saved index of each source and builds the missing ones. An index that cannot be
+    // saved stays in memory, within a limit. Sources past that limit are searched without one.
+    [[nodiscard]] static std::expected<std::shared_ptr<const PositionIndex>, std::string> build(
+        std::span<const GameSource> sources, std::stop_token stop = {}, const SortObserver& observer = {},
+        std::uint64_t min_games = min_source_games);
+
+    // Uses the saved indexes only.
+    [[nodiscard]] static std::shared_ptr<const PositionIndex> open(std::span<const GameSource> sources);
+
     [[nodiscard]] bool covers(std::span<const GameSource> sources) const;
+    // Whether every source has its index on disk.
+    [[nodiscard]] bool saved() const;
+
+    class Reader;
 
 private:
-    std::vector<GameSource> sources_;
-    std::vector<std::array<std::uint64_t, 8>> signatures_;
+    using Signature = std::array<std::uint64_t, 8>;
+
+    struct Part {
+        GameSource source;
+        bool saved = false;
+        std::vector<Signature> signatures;
+    };
+
+    std::vector<Part> parts_;
 };
 
 // First main-line occurrence per game, including starting and final positions.

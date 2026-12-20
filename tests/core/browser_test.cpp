@@ -369,7 +369,7 @@ TEST_CASE("Opening tree finds transpositions across sources and counts the first
 )PGN", 3)};
     const chesscore::PositionQuery query{"rnbqkbnr/ppp1pppp/8/3p4/3P4/5N2/PPP1PPPP/RNBQKB1R b KQkq - 15 40"};
     std::uint64_t progress = 0;
-    auto index = chesscore::PositionIndex::build(sources, {}, [&](auto n, auto) { progress = n; });
+    auto index = chesscore::PositionIndex::build(sources, {}, [&](auto n, auto) { progress = n; }, 1);
     REQUIRE(index);
     CHECK(progress == 7);
     for (auto* use : {index->get(), static_cast<const chesscore::PositionIndex*>(nullptr)}) {
@@ -414,8 +414,9 @@ TEST_CASE("Position search finds every main-line position through captures, prom
 [Event "Standard after a custom start"]
 1.e4 (1.d4 d5) d5 2.exd5 Qxd5 3.-- Qxg2 4.Bxg2 *
 )PGN", 3)};
-    const auto index = chesscore::PositionIndex::build(sources);
+    const auto index = chesscore::PositionIndex::build(sources, {}, {}, 1);
     REQUIRE(index);
+    REQUIRE((*index)->saved());
     for (std::uint32_t game = 0; game < 3; ++game) {
         const auto preview = chesscore::read_game_preview(sources[0], game);
         REQUIRE(preview);
@@ -427,6 +428,101 @@ TEST_CASE("Position search finds every main-line position through captures, prom
                 CHECK(std::ranges::binary_search(tree->matches, game));
             }
         }
+    }
+}
+
+TEST_CASE("Saved position indexes are reused, checked against their database and never hide edited games")
+{
+    Fixture fixture;
+    const auto import = [&](const char* name, const char* first) {
+        return fixture.import(name, std::string("[Event \"A\"]\n1.") + first + " *\n\n[Event \"B\"]\n1.d4 d5 *\n", 2);
+    };
+    const auto source = import("one.ocdb", "e4 e5");
+    const std::span sources(&source, 1);
+    const auto file = source.path / "positions.idx";
+    const chesscore::PositionQuery e4{"rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"};
+    const chesscore::PositionQuery c4{"rnbqkbnr/pppppppp/8/8/2P5/8/PP1PPPPP/RNBQKBNR b KQkq - 0 1"};
+    const auto build = [&] { return chesscore::PositionIndex::build(sources, {}, {}, 1).value(); };
+    const auto matches = [&](const chesscore::PositionQuery& query, const chesscore::PositionIndex* index) {
+        return chesscore::search_position(sources, query, index).value().matches;
+    };
+    const auto damage = [&](std::streamoff offset, std::size_t length) {
+        std::fstream stream(file, std::ios::binary | std::ios::in | std::ios::out);
+        stream.seekp(offset);
+        stream.write(std::string(length, '\0').data(), static_cast<std::streamsize>(length));
+    };
+    using Selection = chesscore::GameSelection;
+
+    SECTION("Small sources and cancelled builds write nothing")
+    {
+        REQUIRE(chesscore::PositionIndex::build(sources));
+        CHECK_FALSE(chesscore::PositionIndex::open(sources)->saved());
+        std::stop_source stop;
+        const auto cancelled = chesscore::PositionIndex::build(sources, stop.get_token(),
+            [&](auto, auto) { stop.request_stop(); }, 1);
+        CHECK_FALSE(cancelled);
+        CHECK(std::ranges::distance(fs::directory_iterator(source.path)) == 3);
+    }
+    SECTION("A saved index is used without rebuilding it")
+    {
+        std::ofstream(source.path / "positions.pending") << "interrupted";
+        CHECK(build()->saved());
+        CHECK_FALSE(fs::exists(source.path / "positions.pending"));
+        CHECK_FALSE(fs::exists(source.path / "positions.lock"));
+        CHECK(fs::file_size(file) == 32 + 2 * 64);
+        CHECK(matches(e4, chesscore::PositionIndex::open(sources).get()) == Selection{0});
+        damage(32, 64); // An empty signature hides the first game, which shows that the file is read.
+        CHECK(matches(e4, build().get()).empty());
+        CHECK(matches(e4, nullptr) == Selection{0});
+        CHECK(chesscore::filter_games(sources, {{}, {}, {}, e4}) == Selection{});
+    }
+    SECTION("Edited games are always searched")
+    {
+        const auto before = build();
+        auto editor = chesscore::open_game_editor(source, 0).value();
+        const auto root = editor->node(0).children.at(0);
+        editor->remove_move(root);
+        const auto move = editor->prepare_move(0, 10, 26, '\0');
+        REQUIRE(move);
+        editor->insert_move(move->node, 0);
+        REQUIRE(editor->save());
+        const auto written = fs::last_write_time(file);
+        for (const auto& index : {before, build()}) {
+            CHECK(matches(c4, index.get()) == Selection{0});
+            CHECK(matches(e4, index.get()).empty());
+        }
+        CHECK(fs::last_write_time(file) == written);
+        // The index describes the base records even when it is built after the edit.
+        std::ifstream first(file, std::ios::binary);
+        const std::string original((std::istreambuf_iterator<char>(first)), {});
+        first.close();
+        REQUIRE(fs::remove(file));
+        REQUIRE(build()->saved());
+        std::ifstream second(file, std::ios::binary);
+        CHECK(std::string((std::istreambuf_iterator<char>(second)), {}) == original);
+    }
+    SECTION("Truncated, unknown and foreign indexes are rebuilt")
+    {
+        REQUIRE(build()->saved());
+        fs::resize_file(file, fs::file_size(file) - 1);
+        CHECK_FALSE(chesscore::PositionIndex::open(sources)->saved());
+        CHECK(matches(e4, build().get()) == Selection{0});
+        damage(8, 4);
+        CHECK_FALSE(chesscore::PositionIndex::open(sources)->saved());
+        CHECK(matches(e4, build().get()) == Selection{0});
+        const auto other = import("two.ocdb", "c4 c5"); // The same sizes, with different moves.
+        REQUIRE(chesscore::PositionIndex::build(std::span(&other, 1), {}, {}, 1).value()->saved());
+        fs::copy_file(other.path / "positions.idx", file, fs::copy_options::overwrite_existing);
+        CHECK_FALSE(chesscore::PositionIndex::open(sources)->saved());
+        CHECK(matches(e4, build().get()) == Selection{0});
+    }
+    SECTION("An index that cannot be saved stays in memory")
+    {
+        REQUIRE(fs::create_directories(file / "blocked"));
+        const auto index = build();
+        CHECK_FALSE(index->saved());
+        CHECK(matches(e4, index.get()) == Selection{0});
+        CHECK_FALSE(fs::exists(source.path / "positions.pending"));
     }
 }
 
@@ -445,8 +541,9 @@ TEST_CASE("Exact positions distinguish rights, legal en passant, side to move an
 [FEN "4k3/8/8/8/8/8/8/4K2R w H - 0 1"]
 1.O-O *
 )PGN", 3)};
-    const auto index = chesscore::PositionIndex::build(sources);
+    const auto index = chesscore::PositionIndex::build(sources, {}, {}, 1);
     REQUIRE(index);
+    REQUIRE((*index)->saved());
     const auto find = [&](std::string fen, bool variant = false) {
         return chesscore::search_position(sources, {fen, variant}, index->get()).value();
     };
