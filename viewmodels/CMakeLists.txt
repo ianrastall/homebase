@@ -1,4 +1,5 @@
 add_library(viewmodels STATIC src/workspace_view_model.cpp include/ocdb/workspace_view_model.hpp
+    src/session_store.cpp include/ocdb/session_store.hpp
     src/opening_tree_view_model.cpp include/ocdb/opening_tree_view_model.hpp
     src/game_table_view_model.cpp src/game_table_model.cpp
     src/game_catalog_view_model.cpp include/ocdb/game_catalog_view_model.hpp

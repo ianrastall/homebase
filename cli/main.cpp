@@ -1,4 +1,5 @@
 #include <chesscore/database.hpp>
+#include <chesscore/maintenance.hpp>
 #include <chesscore/player_names.hpp>
 #include <chesscore/version.hpp>
 #include <chesscore/opening_tree.hpp>
@@ -130,6 +131,46 @@ int change_pgn_tag(std::span<const path> args)
     return 0;
 }
 
+void print_problems(const std::vector<chesscore::DatabaseProblem>& problems)
+{
+    for (const auto& problem : problems) {
+        if (problem.game) std::cout << *problem.game + 1;
+        std::cout << '\t' << problem.message << '\n';
+    }
+}
+
+int check_database(const path& database)
+{
+    Stopwatch watch;
+    const auto check = chesscore::check_database(database);
+    if (!check) throw std::runtime_error(check.error());
+    print_problems(check->problems);
+    std::cerr << "Checked " << check->games << " games, " << check->edited << " of them edited, in " << watch.lap() << " ms. "
+              << check->problem_count << " problems. "
+              << (check->compared ? "The checksums were compared.\n" : check->recorded ? "Checksums were added.\n" : "There are no checksums.\n");
+    if (check->index_removed) std::cerr << "The position index was wrong and has been removed.\n";
+    return check->problem_count == 0 ? 0 : 1;
+}
+
+int compact_database(const path& database)
+{
+    Stopwatch watch;
+    const auto result = chesscore::compact_database(database);
+    if (!result) throw std::runtime_error(result.error());
+    std::cerr << "Merged " << result->merged << " edited games in " << watch.lap() << " ms. " << result->bytes_before << " bytes before, "
+              << result->bytes_after << " after.\n";
+    return 0;
+}
+
+int salvage_database(const path& database, const path& destination)
+{
+    const auto result = chesscore::salvage_database(database, destination);
+    if (!result) throw std::runtime_error(result.error());
+    print_problems(result->problems);
+    std::cerr << "Copied " << result->games << " games. Skipped " << result->skipped << ".\n";
+    return result->skipped == 0 ? 0 : 1;
+}
+
 int run(std::span<const path> args)
 {
     if (args.empty() || (args.size() == 1 && args[0] == "--help")) {
@@ -142,6 +183,9 @@ int run(std::span<const path> args)
                   << "  ocdb-cli export-player-names <database.ocdb> <names.tsv>\n"
                   << "  ocdb-cli pack-player-names <names.tsv> <names.bin>\n"
                   << "  ocdb-cli normalize-player-names <database.ocdb> <names.tsv|names.bin> <output.ocdb>\n"
+                  << "  ocdb-cli check <database.ocdb>\n"
+                  << "  ocdb-cli compact <database.ocdb>\n"
+                  << "  ocdb-cli copy-readable <database.ocdb> <output.ocdb>\n"
                   << "  ocdb-cli check-pgn <file.pgn>\n"
                   << "  ocdb-cli change-pgn-tag <input.pgn> <output.pgn> <player|event|site|date|round|eco> \"<old value>\" \"<new value>\"\n"
                   << "  ocdb-cli --version\n";
@@ -211,6 +255,9 @@ int run(std::span<const path> args)
         std::cerr << "Replaced " << normalized->replacements << " player-name tags in " << normalized->games << " games.\n";
         return 0;
     }
+    if (args[0] == "check" && args.size() == 2) return check_database(args[1]);
+    if (args[0] == "compact" && args.size() == 2) return compact_database(args[1]);
+    if (args[0] == "copy-readable" && args.size() == 3) return salvage_database(args[1], args[2]);
     if (args[0] == "check-pgn" && args.size() == 2) return check_pgn(args[1]);
     if (args[0] == "change-pgn-tag" && args.size() == 6) return change_pgn_tag(args.subspan(1));
 

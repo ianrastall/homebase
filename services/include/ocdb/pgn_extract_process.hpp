@@ -2,7 +2,8 @@
 
 #include <QProcess>
 #include <QStringList>
-#include <QTemporaryDir>
+
+#include <ocdb/staging_folder.hpp>
 
 #include <functional>
 #include <memory>
@@ -85,7 +86,7 @@ private:
 
     PgnExtractJob job_;
     PgnExtractResult result_;
-    std::unique_ptr<QTemporaryDir> staging_;
+    std::unique_ptr<StagingFolder> staging_;
     QProcess process_;
     QByteArray pendingErrors_;
     QString errors_;

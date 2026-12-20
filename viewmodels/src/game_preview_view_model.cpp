@@ -4,6 +4,7 @@
 #include <chesscore/uci.hpp>
 
 #include "latest_task.hpp"
+#include "session_data.hpp"
 
 #include <QUndoStack>
 
@@ -189,6 +190,7 @@ struct GamePreviewViewModel::State {
     int ply = 0;
     int variationFork = -1;
     bool saving = false;
+    QByteArray restoring; // While it loads.
     LatestTask task;
     LatestTask saveTask;
 
@@ -308,6 +310,47 @@ void GamePreviewViewModel::loadEditor(const chesscore::GameSource& source, quint
     });
 }
 
+QByteArray GamePreviewViewModel::unsavedState() const
+{
+    if (!modified() || saving()) return {};
+    const auto game = state_->editor->unsaved();
+    if (!game) return {};
+    return session_data::encode(session_data::Board{title(), QString::fromStdWString(state_->source->path.wstring()),
+        state_->source->games, state_->ordinal, QByteArray::fromStdString(game->original), QByteArray::fromStdString(game->edited)});
+}
+
+bool GamePreviewViewModel::restoring() const { return !state_->restoring.isEmpty(); }
+
+void GamePreviewViewModel::restoreUnsaved(const QByteArray& bytes)
+{
+    const auto board = session_data::readBoard(bytes);
+    if (!board || modified() || saving()) {
+        emit restored(false, bytes);
+        return;
+    }
+    clear();
+    const chesscore::GameSource source{std::filesystem::path(board->database.toStdWString()), board->games};
+    state_->source = source;
+    state_->ordinal = board->ordinal;
+    state_->preview.status = tr("Restoring unsaved changes…");
+    state_->restoring = bytes;
+    emit gameChanged();
+    state_->task.submit([this, source, bytes, board = *board](std::stop_token stop) -> LatestTask::Completion {
+        auto loaded = chesscore::restore_game_editor(source, board.ordinal, {board.original.toStdString(), board.edited.toStdString()}, stop);
+        if (!loaded) throw std::runtime_error(loaded.error());
+        auto preview = describe((*loaded)->headers(), (*loaded)->chess960());
+        return [this, editor = std::move(*loaded), preview = std::move(preview)]() mutable {
+            const auto bytes = std::exchange(state_->restoring, {});
+            state_->editor = std::move(editor);
+            state_->preview = std::move(preview);
+            ++state_->explorerRevision;
+            selectEditorNode(0);
+            state_->history.resetClean(); // The views hear of the edits, so the position must be there.
+            emit restored(true, bytes);
+        };
+    }, [this](const QString&) { clear(); });
+}
+
 void GamePreviewViewModel::goToMainLinePosition(const std::string& positionKey)
 {
     if (!editorReady() || saving()) return;
@@ -335,6 +378,8 @@ void GamePreviewViewModel::clear()
     state_->ply = 0;
     state_->history.clear();
     emit gameChanged();
+    // Another game took its place, or it does not fit its database any more.
+    if (const auto bytes = std::exchange(state_->restoring, {}); !bytes.isEmpty()) emit restored(false, bytes);
 }
 
 void GamePreviewViewModel::goToPly(int ply)

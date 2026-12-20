@@ -14,6 +14,8 @@ class QAbstractItemModel;
 
 namespace ocdb {
 
+class SessionStore;
+
 // One PGN file edited as source. The text document is the only place where a game changes: the board, the tag
 // table and the annotation commands make text edits in it, so its undo history covers them all.
 class PgnSourceViewModel final : public QObject {
@@ -24,7 +26,8 @@ public:
     enum class Values { player, event, site, date, round, eco };
     using MoveResult = GamePreviewViewModel::MoveResult;
 
-    explicit PgnSourceViewModel(QObject* parent = nullptr);
+    // The store receives a copy of the unsaved edits.
+    explicit PgnSourceViewModel(QObject* parent = nullptr, SessionStore* session = nullptr);
     ~PgnSourceViewModel() override;
 
     [[nodiscard]] QString path() const;
@@ -45,6 +48,10 @@ public:
     void save(const QString& destination = {});
     void check();
     void cancel();
+    // Opens the file of an earlier session with its unsaved edits. When they do not fit the file any more, the edited
+    // games go to a new file, which opens instead.
+    void restoreUnsaved(const QByteArray& edits);
+    [[nodiscard]] bool restoring() const;
 
     [[nodiscard]] QAbstractItemModel* games() const;
     [[nodiscard]] bool listing() const;
@@ -120,6 +127,7 @@ signals:
     void gameReplaced();    // Another game's text is in the document.
     void selectionRequested(int begin, int end);
     void message(const QString& text);
+    void recovered(const QString& text); // The open file holds games that could not be restored in their own file.
 
 private:
     struct State;
@@ -128,6 +136,9 @@ private:
     void startJob(Job job, std::function<std::function<void()>(std::stop_token, const std::function<void(quint64, quint64)>&)> work);
     void resetGames();
     void startScan();
+    void replayEdits();
+    void recoverEdits();
+    void clearCopy();
     void refreshList();
     void refreshValues();
     void loadGame(quint32 game);

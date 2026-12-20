@@ -4,7 +4,9 @@
 
 #include <QApplication>
 #include <QCommandLineParser>
+#include <QDir>
 #include <QFileInfo>
+#include <QStandardPaths>
 #include <QTimer>
 
 int main(int argc, char* argv[])
@@ -18,8 +20,7 @@ int main(int argc, char* argv[])
     };
     titania::prepareProcess(identity);
     QApplication app(argc, argv);
-    ocdb::WorkspaceViewModel viewModel;
-    identity.version = viewModel.version();
+    identity.version = ocdb::WorkspaceViewModel::version();
     titania::initialize(app, identity);
     // Versions before 0.4.0 stored settings under Homebase/Homebase.
     titania::importLegacySettings(QStringLiteral("Homebase"), QStringLiteral("Homebase"));
@@ -38,9 +39,13 @@ int main(int argc, char* argv[])
     const auto files = arguments.positionalArguments();
     if (files.size() > 1) arguments.showHelp(2);
 
+    const bool testing = arguments.isSet(smokeTest);
+    ocdb::WorkspaceViewModel viewModel(nullptr, testing ? QString{}
+        : QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)).filePath(QStringLiteral("sessions")));
     ocdb::ui::Workspace workspace(viewModel);
     using Window = ocdb::WorkspaceViewModel::Window;
     viewModel.openWindow(Window::Databases);
+    viewModel.session().findEarlier();
     if (!files.isEmpty()) {
         const QFileInfo file(files.front());
         if (file.suffix().compare(QStringLiteral("pgn"), Qt::CaseInsensitive) == 0) viewModel.openPgnSource(file.absoluteFilePath());
@@ -54,7 +59,7 @@ int main(int argc, char* argv[])
         viewModel.openWindow(Window::PgnTools);
         viewModel.openWindow(Window::PgnSource);
     }
-    if (arguments.isSet(smokeTest)) {
+    if (testing) {
         QTimer::singleShot(0, &app, [&] { app.exit(workspace.smokeTest() ? 0 : 1); });
     }
     return app.exec();

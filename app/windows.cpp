@@ -61,7 +61,9 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <functional>
 #include <memory>
+#include <numeric>
 
 namespace {
 
@@ -146,6 +148,10 @@ QWidget* jobPanel(ocdb::WorkspaceViewModel& viewModel)
             }
             message->setText(text);
         });
+    QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::jobProgress, widget, [=](quint64 done, quint64 total) {
+        progress->setRange(0, 1000);
+        progress->setValue(total == 0 ? 0 : static_cast<int>(1000.0 * static_cast<double>(std::min(done, total)) / static_cast<double>(total)));
+    });
     const auto finished = [=](bool, const QString& text) {
         message->setText(text);
         progress->hide();
@@ -160,6 +166,39 @@ QWidget* jobPanel(ocdb::WorkspaceViewModel& viewModel)
         cancel->show();
     }
     return widget;
+}
+
+// What the last check of a database found.
+QWidget* reportPane(ocdb::WorkspaceViewModel& viewModel, const std::function<void()>& show)
+{
+    auto* pane = new QWidget;
+    auto* layout = new QVBoxLayout(pane);
+    auto* summary = new QLabel(QObject::tr("Select a database and choose Check Database."), pane);
+    summary->setTextFormat(Qt::PlainText);
+    summary->setWordWrap(true);
+    auto* problems = emptyTable({QObject::tr("Game"), QObject::tr("Problem")});
+    problems->setObjectName(QStringLiteral("databaseProblems"));
+    problems->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    problems->header()->setSectionResizeMode(QHeaderView::Interactive);
+    problems->header()->resizeSection(0, 110);
+    problems->header()->setStretchLastSection(true);
+    problems->hide();
+    layout->addWidget(summary);
+    layout->addWidget(problems, 1);
+    layout->addStretch();
+    QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::databaseReported, pane, [=](const ocdb::DatabaseReport& report) {
+        summary->setText(QObject::tr("%1: %2").arg(QFileInfo(report.database).fileName(), report.summary));
+        auto* model = static_cast<QStandardItemModel*>(problems->model());
+        model->removeRows(0, model->rowCount());
+        for (const auto& problem : report.problems) {
+            auto* text = new QStandardItem(problem.text);
+            text->setToolTip(problem.text);
+            model->appendRow({new QStandardItem(problem.game ? QLocale().toString(*problem.game) : QString{}), text});
+        }
+        problems->setVisible(!report.problems.isEmpty());
+        show();
+    });
+    return pane;
 }
 
 void buildDatabases(ads::CDockManager& manager, QMainWindow& window, ocdb::WorkspaceViewModel& viewModel)
@@ -222,7 +261,7 @@ void buildDatabases(ads::CDockManager& manager, QMainWindow& window, ocdb::Works
         [=](const QString& directory, quint64 games) {
             const auto path = QDir::cleanPath(QFileInfo(directory).absoluteFilePath());
             if (const auto row = rowFor(path); row > 0) model->removeRow(row);
-            insertDatabase(1, path, QLocale().toString(games));
+            insertDatabase(1, path, games == 0 ? QString{} : QLocale().toString(games));
             constexpr int maximumRecent = 12;
             if (model->rowCount() > maximumRecent + 1) model->removeRow(maximumRecent + 1);
             persist();
@@ -248,9 +287,15 @@ void buildDatabases(ads::CDockManager& manager, QMainWindow& window, ocdb::Works
     auto* deleteAction = window.findChild<QAction*>(QStringLiteral("deleteDatabase"));
     addButton(QStringLiteral("forgetDatabase"));
     addButton(QStringLiteral("deleteDatabase"));
+    auto* checkAction = window.findChild<QAction*>(QStringLiteral("checkDatabase"));
+    auto* compactAction = window.findChild<QAction*>(QStringLiteral("compactDatabase"));
+    auto* copyAction = window.findChild<QAction*>(QStringLiteral("copyReadableGames"));
     const auto busy = std::make_shared<bool>(false);
     const auto refresh = [=, &viewModel] {
         const bool saved = !selectedPath().isEmpty();
+        checkAction->setEnabled(saved && !viewModel.importing());
+        compactAction->setEnabled(saved && !*busy && !viewModel.importing());
+        copyAction->setEnabled(checkAction->isEnabled());
         removeAction->setEnabled(saved && !viewModel.importing());
         deleteAction->setEnabled(saved && !*busy && !viewModel.importing());
     };
@@ -275,14 +320,74 @@ void buildDatabases(ads::CDockManager& manager, QMainWindow& window, ocdb::Works
         confirm.exec();
         if (confirm.clickedButton() == move) viewModel.deleteDatabase(path);
     });
+    QObject::connect(checkAction, &QAction::triggered, pane, [=, &viewModel] { viewModel.checkDatabase(selectedPath()); });
+    QObject::connect(compactAction, &QAction::triggered, pane, [=, &viewModel] { viewModel.compactDatabase(selectedPath()); });
+    QObject::connect(copyAction, &QAction::triggered, pane, [=, &viewModel, &window] {
+        const QFileInfo source(selectedPath());
+        QFileDialog output(&window, QObject::tr("Copy Readable Games"), source.absolutePath(), QObject::tr("Homebase databases (*.ocdb)"));
+        output.setAcceptMode(QFileDialog::AcceptSave);
+        output.setDefaultSuffix(QStringLiteral("ocdb"));
+        output.setOption(QFileDialog::DontConfirmOverwrite);
+        output.selectFile(QObject::tr("%1 readable games").arg(source.completeBaseName()) + QStringLiteral(".ocdb"));
+        if (output.exec() == QDialog::Accepted) viewModel.copyReadableGames(source.filePath(), output.selectedFiles().value(0));
+    });
+    databases->setContextMenuPolicy(Qt::ActionsContextMenu);
+    auto* separator = new QAction(databases);
+    separator->setSeparator(true);
+    databases->addActions({checkAction, compactAction, copyAction, separator, removeAction, deleteAction});
     refresh();
+    auto* earlier = new QWidget(pane);
+    earlier->setObjectName(QStringLiteral("earlierSession"));
+    auto* earlierLayout = new QHBoxLayout(earlier);
+    earlierLayout->setContentsMargins(0, 0, 0, 0);
+    auto* earlierText = new QLabel(earlier);
+    earlierText->setTextFormat(Qt::PlainText);
+    earlierText->setWordWrap(true);
+    earlierLayout->addWidget(earlierText, 1);
+    for (const auto& id : {QStringLiteral("restoreSession"), QStringLiteral("discardSession")}) {
+        auto* action = window.findChild<QAction*>(id);
+        auto* button = new QPushButton(action->text(), earlier);
+        QObject::connect(button, &QPushButton::clicked, action, &QAction::trigger);
+        earlierLayout->addWidget(button);
+    }
+    const auto showEarlier = [=, &viewModel] {
+        earlierText->setText(viewModel.earlierSession());
+        earlier->setVisible(!earlierText->text().isEmpty());
+    };
+    QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::earlierSessionChanged, earlier, showEarlier);
+    showEarlier();
+    layout->addWidget(earlier);
     layout->addLayout(actions);
     layout->addWidget(databases, 1);
     manager.setCentralWidget(dock(manager, "databases", QObject::tr("Databases"), pane));
     manager.addDockWidget(ads::LeftDockWidgetArea, dock(manager, "locations", QObject::tr("Locations"),
         emptyPanel(QObject::tr("No locations added"))));
-    manager.addDockWidget(ads::BottomDockWidgetArea, dock(manager, "jobs", QObject::tr("Jobs"),
+    auto* lower = manager.addDockWidget(ads::BottomDockWidgetArea, dock(manager, "jobs", QObject::tr("Jobs"),
         jobPanel(viewModel)));
+    manager.addDockWidget(ads::CenterDockWidgetArea, dock(manager, "databaseCheck", QObject::tr("Check Results"),
+        reportPane(viewModel, [&manager] {
+            auto* panel = manager.findDockWidget(QStringLiteral("databaseCheck"));
+            panel->toggleView(true);
+            panel->raise();
+            // Beside the short list of jobs there is no room for a list of problems.
+            auto* area = panel->dockAreaWidget();
+            auto* splitter = area ? qobject_cast<QSplitter*>(area->parentWidget()) : nullptr;
+            const auto* report = panel->widget()->findChild<QTreeView*>(QStringLiteral("databaseProblems"));
+            if (!splitter || splitter->orientation() != Qt::Vertical || !report || report->isHidden()) return;
+            auto sizes = splitter->sizes();
+            const auto index = splitter->indexOf(area);
+            const auto wanted = std::accumulate(sizes.begin(), sizes.end(), 0) / 3;
+            if (sizes.size() < 2 || sizes[index] >= wanted) return;
+            auto& other = sizes[index > 0 ? index - 1 : 1];
+            const auto moved = std::min(wanted - sizes[index], other / 2);
+            other -= moved;
+            sizes[index] += moved;
+            splitter->setSizes(sizes);
+        })), lower);
+    lower->setCurrentIndex(0);
+    QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::jobStarted, &manager, [&manager] {
+        if (auto* jobs = manager.findDockWidget(QStringLiteral("jobs")); !jobs->isClosed()) jobs->raise(); // It has the Cancel button.
+    });
 }
 
 QPushButton* columnPicker(QWidget* pane, QHeaderView* header, const QList<ocdb::GameTableColumn>& columns)
@@ -742,7 +847,9 @@ void buildBoard(ads::CDockManager& manager, QMainWindow& window, ocdb::Workspace
 
 void buildPgnSource(ads::CDockManager& manager, QMainWindow& window, ocdb::WorkspaceViewModel& workspace)
 {
-    auto* model = new ocdb::PgnSourceViewModel(&window);
+    auto* model = new ocdb::PgnSourceViewModel(&window, &workspace.session());
+    QObject::connect(&workspace, &ocdb::WorkspaceViewModel::pgnSourceRestoreRequested, model, &ocdb::PgnSourceViewModel::restoreUnsaved);
+    QObject::connect(model, &ocdb::PgnSourceViewModel::recovered, window.statusBar(), [status = window.statusBar()](const QString& text) { status->showMessage(text); });
     const auto menu = [&window](const QString& title, const char* id) {
         auto* commands = new QMenu(title, &window);
         commands->setObjectName(QString::fromLatin1(id));
@@ -859,6 +966,7 @@ void ocdb::ui::buildWindow(QMainWindow& window, WorkspaceViewModel::Window kind,
             viewMenu->addAction(panel->toggleViewAction());
         }
     }
+    if (kind == Window::Databases) window.menuBar()->addMenu(window.findChild<QMenu*>(QStringLiteral("databaseCommands")));
     if (kind == Window::Board) {
         viewMenu->addSeparator();
         viewMenu->addMenu(window.findChild<QMenu*>(QStringLiteral("notationCommands")));

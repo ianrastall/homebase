@@ -66,6 +66,10 @@ public:
     void load(const chesscore::GameSource& source, quint64 game, const std::string& positionKey = {});
     void loadEditor(const chesscore::GameSource& source, quint64 game, const std::string& positionKey = {});
     void goToMainLinePosition(const std::string& positionKey);
+    // The unsaved changes of the Board, for a session store. Empty when there are none.
+    [[nodiscard]] QByteArray unsavedState() const;
+    void restoreUnsaved(const QByteArray& state);
+    [[nodiscard]] bool restoring() const;
     [[nodiscard]] bool isEditing(const chesscore::GameSource& source, quint64 game) const;
     [[nodiscard]] bool editorReady() const;
     [[nodiscard]] bool modified() const;
@@ -125,6 +129,7 @@ signals:
     void editorChanged();
     void saveStatus(const QString& message);
     void gameSaved(const QString& database);
+    void restored(bool ok, const QByteArray& state);
 
 private:
     struct State;

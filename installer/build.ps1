@@ -1,12 +1,15 @@
 # Builds HomebaseSetup.exe in the project root and keeps a copy in build\installer from the Release preset.
 # Run inside D:\titania\toolchain\Enter-Toolchain.ps1 after building windows-msvc-release.
-param([string] $Preset = 'windows-msvc-release')
+# test-upgrade.ps1 builds a copy with another identity into another folder.
+param([string] $Preset = 'windows-msvc-release', [hashtable] $Identity, [string] $OutputDir)
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'app.ps1')
 $root = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $root "build\$Preset"
-$output = New-Item -ItemType Directory -Force -Path (Join-Path $root 'build\installer')
+if ($Identity) { $App = $Identity }
+if (!$OutputDir) { $OutputDir = Join-Path $root 'build\installer' }
+$output = New-Item -ItemType Directory -Force -Path $OutputDir
 
 # The ADS license file is also named LICENSE, so it ships under a distinct name.
 $adsLicense = Join-Path $output.FullName 'Qt-ADS-LGPL-2.1.txt'
@@ -30,4 +33,4 @@ $fastchessNotices = @(& (Join-Path $PSScriptRoot 'fastchess.ps1') -BuildDir $bui
         (Join-Path $root 'core\third_party\chess-library.LICENSE'), (Join-Path $root 'app\resources\merida\GPL-2.0.txt'),
         (Join-Path $root 'data\player-names.tar.gz'), (Join-Path $root 'data\build_player_names.py'), $adsLicense, $fathomLicense) + $stockfishNotices + $fastchessNotices)
 
-Copy-Item -LiteralPath (Join-Path $output.FullName 'HomebaseSetup.exe') -Destination (Join-Path $root 'HomebaseSetup.exe') -Force
+if (!$Identity) { Copy-Item -LiteralPath (Join-Path $output.FullName 'HomebaseSetup.exe') -Destination (Join-Path $root 'HomebaseSetup.exe') -Force }

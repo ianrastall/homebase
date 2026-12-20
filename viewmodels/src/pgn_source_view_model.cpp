@@ -1,6 +1,9 @@
 #include <ocdb/pgn_source_view_model.hpp>
 
+#include <ocdb/session_store.hpp>
+
 #include "latest_task.hpp"
+#include "session_data.hpp"
 
 #include <chesscore/pgn_source.hpp>
 #include <chesscore/source_game.hpp>
@@ -9,12 +12,15 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QLocale>
+#include <QSaveFile>
+#include <QSet>
 #include <QTextCursor>
 #include <QTimer>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <map>
 
 namespace {
 
@@ -49,6 +55,29 @@ QString sentence(QString text)
 {
     if (!text.isEmpty()) text[0] = text.at(0).toUpper();
     return text;
+}
+
+using ocdb::session_data::Step;
+
+// The change that turns one text into another.
+Step textStep(quint32 game, const std::string& from, const std::string& to)
+{
+    const auto shorter = std::min(from.size(), to.size());
+    std::size_t prefix = 0;
+    while (prefix < shorter && from[prefix] == to[prefix]) ++prefix;
+    std::size_t suffix = 0;
+    while (suffix < shorter - prefix && from[from.size() - 1 - suffix] == to[to.size() - 1 - suffix]) ++suffix;
+    const auto size = [](std::size_t n) { return static_cast<qint64>(n); };
+    return {Step::Kind::text, game, size(prefix), size(from.size() - prefix - suffix),
+        QByteArray(to.data() + prefix, size(to.size() - prefix - suffix)), {}, 0};
+}
+
+void applyStep(const Step& step, std::string& text)
+{
+    const auto size = static_cast<qint64>(text.size());
+    if (step.offset < 0 || step.removed < 0 || step.offset > size || step.removed > size - step.offset)
+        throw std::runtime_error("the copy of the changes is damaged");
+    text.replace(static_cast<std::size_t>(step.offset), static_cast<std::size_t>(step.removed), step.text.constData(), static_cast<std::size_t>(step.text.size()));
 }
 
 // The document's text as UTF-8, with both kinds of positions.
@@ -403,6 +432,19 @@ struct ocdb::PgnSourceViewModel::State {
     bool selecting = false;
     PreviewBoardPosition position;
 
+    ocdb::SessionStore* session = nullptr;
+    bool copied = false;       // The session has a copy of the edits.
+    QSet<quint32> copiedGames; // Those whose text before the edits is in it.
+    std::optional<ocdb::session_data::Source> restoring;
+
+    void copy(const Step& step)
+    {
+        if (!session) return;
+        if (!copied) session->write(ocdb::SessionStore::Part::source, ocdb::session_data::encodeHeader({path, {}}));
+        copied = true;
+        session->append(ocdb::SessionStore::Part::source, ocdb::session_data::encode(step));
+    }
+
     LatestTask listTask;
     LatestTask valuesTask;
     LatestTask loadTask;
@@ -410,9 +452,10 @@ struct ocdb::PgnSourceViewModel::State {
     std::jthread worker; // The last member, so that it ends first.
 };
 
-ocdb::PgnSourceViewModel::PgnSourceViewModel(QObject* parent) : QObject(parent), state_(std::make_unique<State>(*this))
+ocdb::PgnSourceViewModel::PgnSourceViewModel(QObject* parent, SessionStore* session) : QObject(parent), state_(std::make_unique<State>(*this))
 {
     auto& s = *state_;
+    s.session = session;
     s.delay->setSingleShot(true);
     s.delay->setInterval(parseDelay);
     connect(s.delay, &QTimer::timeout, this, [this] {
@@ -526,13 +569,18 @@ void ocdb::PgnSourceViewModel::open(const QString& path)
     const auto file = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
     startJob(Job::opening, [this, file](std::stop_token, const auto&) -> std::function<void()> {
         auto opened = PgnSource::open(file.toStdWString());
-        if (!opened) return [this, error = QString::fromUtf8(opened.error())] { emit message(sentence(error)); };
+        if (!opened) return [this, error = QString::fromUtf8(opened.error())] {
+            emit message(sentence(error));
+            recoverEdits();
+        };
         return [this, file, source = std::move(*opened)] {
             auto& s = *state_;
             if (s.cancelling) {
                 emit message(tr("Opening was cancelled."));
+                recoverEdits();
                 return;
             }
+            clearCopy();
             s.source = source;
             s.path = file;
             s.filter.clear();
@@ -552,6 +600,7 @@ void ocdb::PgnSourceViewModel::closeFile()
         return;
     }
     auto& s = *state_;
+    clearCopy();
     s.source.reset();
     s.path.clear();
     s.filter.clear();
@@ -603,10 +652,15 @@ void ocdb::PgnSourceViewModel::startScan()
             if (!scanned) {
                 emit message(state.cancelling ? tr("Opening was cancelled.") : sentence(QString::fromUtf8(scanned.error())));
                 closeFile(); // An incomplete index cannot be saved.
+                recoverEdits();
                 return;
             }
             state.status = state.source->status();
             state.games->grow(state.status.games);
+            if (state.restoring) {
+                replayEdits();
+                return;
+            }
             emit message(tr("%1 games opened").arg(QLocale().toString(state.status.games)));
             if (state.reopen && state.status.games > 0) openGame(std::min(*state.reopen, state.status.games - 1));
             else if (!state.game && !state.loadingGame && state.status.games > 0) openGame(0);
@@ -614,6 +668,127 @@ void ocdb::PgnSourceViewModel::startScan()
             if (!state.filter.isEmpty() || state.value || state.sortColumn >= 0) refreshList();
             emit listChanged();
             refreshValues();
+        };
+    });
+}
+
+void ocdb::PgnSourceViewModel::clearCopy()
+{
+    auto& s = *state_;
+    if (s.restoring) return; // It is still needed.
+    s.copiedGames.clear();
+    if (s.session && std::exchange(s.copied, false)) s.session->remove(SessionStore::Part::source);
+}
+
+bool ocdb::PgnSourceViewModel::restoring() const { return state_->restoring.has_value(); }
+
+void ocdb::PgnSourceViewModel::restoreUnsaved(const QByteArray& edits)
+{
+    auto& s = *state_;
+    auto restored = session_data::readSource(edits);
+    if (!restored || restoring()) return;
+    if (busy() || modified()) {
+        emit message(tr("Save or discard the current changes first."));
+        return;
+    }
+    if (s.session) s.session->write(SessionStore::Part::source, edits);
+    s.copied = true;
+    s.restoring = std::move(restored);
+    open(s.restoring->path);
+}
+
+void ocdb::PgnSourceViewModel::replayEdits()
+{
+    auto& s = *state_;
+    startJob(Job::changing, [this, source = s.source, steps = s.restoring->steps](std::stop_token stop, const auto&) -> std::function<void()> {
+        QString error;
+        std::optional<quint32> last;
+        try {
+            for (const auto& step : steps) {
+                if (stop.stop_requested()) throw std::runtime_error("cancelled");
+                const auto read = [&] {
+                    auto game = source->read(step.game);
+                    if (!game) throw std::runtime_error(game.error());
+                    return std::move(*game);
+                };
+                switch (step.kind) {
+                case Step::Kind::open:
+                    if (read().text != step.text.toStdString()) throw std::runtime_error("the file has changed");
+                    break;
+                case Step::Kind::text: {
+                    auto game = read();
+                    auto text = game.text;
+                    applyStep(step, text);
+                    source->edit(step.game, game, text);
+                    last = step.game;
+                    break;
+                }
+                case Step::Kind::value:
+                    if (const auto changed = source->change_value(valueColumns(static_cast<Values>(step.values)), step.text.toStdString(), step.to.toStdString(), stop); !changed)
+                        throw std::runtime_error(changed.error());
+                    break;
+                case Step::Kind::undo: source->undo_change(); break;
+                }
+            }
+        } catch (const std::exception& problem) {
+            error = QString::fromUtf8(problem.what());
+        }
+        return [this, error, last] {
+            auto& state = *state_;
+            if (!error.isEmpty()) {
+                closeFile();
+                recoverEdits();
+                return;
+            }
+            state.restoring.reset();
+            state.status = state.source->status();
+            state.games->updateAll();
+            emit message(tr("Restored unsaved changes in %1 games").arg(QLocale().toString(state.status.modified)));
+            if (last) loadGame(*last);
+            else if (state.status.games > 0) loadGame(state.game.value_or(0));
+            emit listChanged();
+            refreshValues();
+        };
+    });
+}
+
+// Writes the edited games to a new file when they cannot be put back.
+void ocdb::PgnSourceViewModel::recoverEdits()
+{
+    auto& s = *state_;
+    if (!s.restoring) return;
+    const auto edits = std::move(*std::exchange(s.restoring, {}));
+    if (!s.session) return;
+    const auto name = QFileInfo(edits.path).fileName();
+    startJob(Job::saving, [this, edits, name, target = s.session->recoveredFile(name)](std::stop_token, const auto&) -> std::function<void()> {
+        std::map<quint32, std::pair<std::string, std::string>> games; // Before and after.
+        for (const auto& step : edits.steps) {
+            if (step.kind == Step::Kind::open) {
+                const auto text = step.text.toStdString();
+                if (const auto [game, added] = games.try_emplace(step.game, text, text); !added) game->second.second = text;
+            } else if (step.kind == Step::Kind::text) {
+                if (const auto game = games.find(step.game); game != games.end()) applyStep(step, game->second.second);
+            }
+        }
+        std::erase_if(games, [](const auto& game) { return game.second.first == game.second.second || game.second.second.empty(); });
+        if (!games.empty()) {
+            QSaveFile file(target);
+            if (!QDir().mkpath(QFileInfo(target).absolutePath()) || !file.open(QIODevice::WriteOnly))
+                throw std::runtime_error("the edited games could not be written to " + target.toStdString());
+            for (const auto& [number, texts] : games) {
+                file.write(texts.second.data(), static_cast<qint64>(texts.second.size()));
+                file.write("\n\n");
+            }
+            if (!file.commit()) throw std::runtime_error("the edited games could not be written to " + target.toStdString());
+        }
+        return [this, name, target, count = games.size()] {
+            clearCopy();
+            if (count == 0) {
+                emit message(tr("The changes to %1 could not be restored, because the file is different now.").arg(name));
+                return;
+            }
+            open(target);
+            emit recovered(tr("The changes do not fit %1 any more. The edited games are in this new file.").arg(name));
         };
     });
 }
@@ -636,6 +811,7 @@ void ocdb::PgnSourceViewModel::save(const QString& destination)
                 return;
             }
             state.path = target;
+            clearCopy();
             state.status = state.source->status();
             state.games->updateAll();
             if (state.game) state.opened.file = state.opened.bytes;
@@ -832,7 +1008,7 @@ void ocdb::PgnSourceViewModel::loadGame(quint32 game)
 bool ocdb::PgnSourceViewModel::editable() const
 {
     const auto& s = *state_;
-    return s.source && s.game && !s.loadingGame && s.exact && s.job != Job::saving && s.job != Job::changing;
+    return s.source && s.game && !s.loadingGame && !s.restoring && s.exact && s.job != Job::saving && s.job != Job::changing;
 }
 
 bool ocdb::PgnSourceViewModel::currentModified() const { return state_->source && state_->game && (state_->uncommitted || state_->source->modified(*state_->game)); }
@@ -876,7 +1052,14 @@ void ocdb::PgnSourceViewModel::commit()
     s.uncommitted = false;
     const auto kind = s.opened.kind;
     const EditorText text(documentText(*s.document));
+    const auto before = s.opened.text;
     s.source->edit(*s.game, s.opened, text.bytes());
+    if (s.opened.text != before) {
+        if (!s.copiedGames.contains(*s.game)) s.copy({Step::Kind::open, *s.game, 0, 0, QByteArray::fromStdString(before), {}, 0});
+        s.copiedGames.insert(*s.game);
+        s.copy(textStep(*s.game, before, s.opened.text));
+        if (!modified() && !s.source->can_undo_change()) clearCopy();
+    }
     if (kind == chesscore::PgnTextKind::windows1252 && s.opened.kind == chesscore::PgnTextKind::utf8)
         emit message(tr("This game is now stored as UTF-8, because Windows-1252 has no such character."));
     s.games->update(*s.game);
@@ -1166,14 +1349,18 @@ void ocdb::PgnSourceViewModel::changeValue(const QString& from, const QString& t
     auto& s = *state_;
     if (!s.source || busy()) return;
     commit();
-    startJob(Job::changing, [this, source = s.source, columns = valueColumns(s.valuesKind), from = from.toStdString(), to = to.toStdString()](std::stop_token stop, const auto&) -> std::function<void()> {
-        const auto changed = source->change_value(columns, from, to, stop);
-        return [this, changed] {
+    startJob(Job::changing, [this, source = s.source, kind = s.valuesKind, from = from.toStdString(), to = to.toStdString()](std::stop_token stop, const auto&) -> std::function<void()> {
+        const auto changed = source->change_value(valueColumns(kind), from, to, stop);
+        return [this, changed, kind, from, to] {
             if (!changed) {
                 emit message(sentence(QString::fromUtf8(changed.error())));
                 return;
             }
             emit message(tr("Changed %1 games").arg(QLocale().toString(*changed)));
+            if (*changed != 0) {
+                state_->copy({Step::Kind::value, 0, 0, 0, QByteArray::fromStdString(from), QByteArray::fromStdString(to), static_cast<qint32>(kind)});
+                state_->copiedGames.clear(); // The next edit of a game starts from its new text.
+            }
             state_->games->updateAll();
             if (state_->game) loadGame(*state_->game);
             refreshValues();
@@ -1192,6 +1379,9 @@ void ocdb::PgnSourceViewModel::undoChange()
         const auto changed = source->undo_change();
         return [this, changed] {
             emit message(tr("Restored %1 games").arg(QLocale().toString(changed)));
+            state_->copy({Step::Kind::undo, 0, 0, 0, {}, {}, 0});
+            state_->copiedGames.clear();
+            if (!modified() && !state_->source->can_undo_change()) clearCopy();
             state_->games->updateAll();
             if (state_->game) loadGame(*state_->game);
             refreshValues();

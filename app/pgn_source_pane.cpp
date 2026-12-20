@@ -595,6 +595,10 @@ bool ocdb::ui::confirmDiscardSourceEdits(PgnSourceViewModel& model, QMainWindow&
         window.statusBar()->showMessage(QObject::tr("Wait until the file is saved, or cancel saving."), 6000);
         return false;
     }
+    if (model.restoring()) {
+        window.statusBar()->showMessage(QObject::tr("Wait until the changes are restored."), 6000);
+        return false;
+    }
     model.commit();
     const auto games = model.modifiedGames();
     if (games == 0) return true;

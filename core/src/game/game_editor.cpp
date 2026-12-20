@@ -2,6 +2,7 @@
 
 #include "board_position.hpp"
 #include "db/game_record.hpp"
+#include "db/storage.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -55,6 +56,8 @@ struct GameEditor::Data {
     std::size_t saved_main_length = 0;
     bool chess960 = false;
 
+    void load(std::string_view record, std::stop_token stop);
+
     [[nodiscard]] std::size_t main_length() const
     {
         std::size_t length = 0;
@@ -91,6 +94,26 @@ struct GameEditor::Data {
             id = move.children.front();
             write_siblings = true;
         }
+    }
+
+    [[nodiscard]] Game build(std::stop_token stop) const
+    {
+        Game game;
+        game.tags = tags;
+        game.result = result;
+        const auto length = main_length();
+        if (length != saved_main_length) {
+            for (auto& [name, value] : game.tags) {
+                if (name == "PlyCount") value = std::to_string(length);
+            }
+        }
+        const auto& root = nodes.front().view;
+        for (const auto& item : root.after) game.events.push_back(annotation_event(item));
+        if (!root.children.empty()) write_line(game, root.children.front(), true, 0, stop);
+        game.result_index = static_cast<std::uint32_t>(game.events.size());
+        game.events.insert(game.events.end(), epilogue.begin(), epilogue.end());
+        if (game.events.size() > max_game_events) throw std::runtime_error("game exceeds the event limit");
+        return game;
     }
 };
 
@@ -144,6 +167,64 @@ void GameEditor::set_annotations(MoveNode id, std::vector<MoveAnnotation> before
     node.after = std::move(after);
 }
 
+void GameEditor::Data::load(std::string_view record, std::stop_token stop)
+{
+    auto game = decode_game_record(record);
+    chess960 = is_chess960(normalized_variant(tag(game.tags, "Variant")));
+    headers = {std::string(tag(game.tags, "White")), std::string(tag(game.tags, "Black")),
+        std::string(result_text(game.result)), std::string(tag(game.tags, "Event")), std::string(tag(game.tags, "Date"))};
+    result = game.result;
+    tags = std::move(game.tags);
+    Replay replay(tags);
+    nodes.push_back({{preview_position(replay.board()), 0, {}, {}, {}}, 0});
+    struct Branch {
+        MoveNode anchor;
+        bool started = false;
+        std::vector<MoveAnnotation> prefix;
+    };
+    std::vector<Branch> branches;
+    MoveNode current = 0;
+    for (std::uint32_t i = 0; i < game.result_index; ++i) {
+        if ((i & 255) == 0 && stop.stop_requested()) throw std::runtime_error("game load cancelled");
+        auto& event = game.events[i];
+        switch (event.kind) {
+        case EventKind::move: {
+            const auto move = replay.decode_move(event.value);
+            if (!replay.legal(move)) throw std::runtime_error("illegal move in binary game");
+            const auto id = nodes.size();
+            EditorNode node{advance_preview(replay, move), current, {}, {}, {}};
+            if (!branches.empty() && !branches.back().started) {
+                node.before = std::move(branches.back().prefix);
+                branches.back().started = true;
+            }
+            nodes[current].view.children.push_back(id);
+            nodes.push_back({std::move(node), event.value});
+            current = id;
+            break;
+        }
+        case EventKind::branch:
+            replay.branch();
+            branches.push_back({current, false, {}});
+            current = nodes[current].view.parent;
+            break;
+        case EventKind::end_branch:
+            replay.end_branch();
+            current = branches.back().anchor;
+            branches.pop_back();
+            break;
+        default: {
+            auto& destination = !branches.empty() && !branches.back().started
+                ? branches.back().prefix : nodes[current].view.after;
+            destination.push_back(annotation_from_event(std::move(event)));
+            break;
+        }
+        }
+    }
+    if (!branches.empty()) throw std::runtime_error("unclosed variation in binary game");
+    epilogue.assign(std::make_move_iterator(game.events.begin() + game.result_index), std::make_move_iterator(game.events.end()));
+    saved_main_length = main_length();
+}
+
 std::expected<std::shared_ptr<GameEditor>, std::string> open_game_editor(
     const GameSource& source, std::uint64_t ordinal, std::stop_token stop)
 {
@@ -153,61 +234,38 @@ std::expected<std::shared_ptr<GameEditor>, std::string> open_game_editor(
         data->source = source;
         data->ordinal = ordinal;
         data->original = read_game_record(source, ordinal);
-        auto game = decode_game_record(data->original);
-        data->chess960 = is_chess960(normalized_variant(tag(game.tags, "Variant")));
-        data->headers = {std::string(tag(game.tags, "White")), std::string(tag(game.tags, "Black")),
-            std::string(result_text(game.result)), std::string(tag(game.tags, "Event")), std::string(tag(game.tags, "Date"))};
-        data->result = game.result;
-        data->tags = std::move(game.tags);
-        Replay replay(data->tags);
-        data->nodes.push_back({{preview_position(replay.board()), 0, {}, {}, {}}, 0});
-        struct Branch {
-            MoveNode anchor;
-            bool started = false;
-            std::vector<MoveAnnotation> prefix;
-        };
-        std::vector<Branch> branches;
-        MoveNode current = 0;
-        for (std::uint32_t i = 0; i < game.result_index; ++i) {
-            if ((i & 255) == 0 && stop.stop_requested()) throw std::runtime_error("game load cancelled");
-            auto& event = game.events[i];
-            switch (event.kind) {
-            case EventKind::move: {
-                const auto move = replay.decode_move(event.value);
-                if (!replay.legal(move)) throw std::runtime_error("illegal move in binary game");
-                const auto id = data->nodes.size();
-                EditorNode node{advance_preview(replay, move), current, {}, {}, {}};
-                if (!branches.empty() && !branches.back().started) {
-                    node.before = std::move(branches.back().prefix);
-                    branches.back().started = true;
-                }
-                data->nodes[current].view.children.push_back(id);
-                data->nodes.push_back({std::move(node), event.value});
-                current = id;
-                break;
-            }
-            case EventKind::branch:
-                replay.branch();
-                branches.push_back({current, false, {}});
-                current = data->nodes[current].view.parent;
-                break;
-            case EventKind::end_branch:
-                replay.end_branch();
-                current = branches.back().anchor;
-                branches.pop_back();
-                break;
-            default: {
-                auto& destination = !branches.empty() && !branches.back().started
-                    ? branches.back().prefix : data->nodes[current].view.after;
-                destination.push_back(annotation_from_event(std::move(event)));
-                break;
-            }
-            }
-        }
-        if (!branches.empty()) throw std::runtime_error("unclosed variation in binary game");
-        data->epilogue.assign(std::make_move_iterator(game.events.begin() + game.result_index), std::make_move_iterator(game.events.end()));
-        data->saved_main_length = data->main_length();
+        data->load(data->original, stop);
         return std::shared_ptr<GameEditor>(new GameEditor(std::move(data)));
+    } catch (const std::exception& error) {
+        return std::unexpected(error.what());
+    }
+}
+
+std::expected<std::shared_ptr<GameEditor>, std::string> restore_game_editor(
+    const GameSource& source, std::uint64_t ordinal, const UnsavedGame& game, std::stop_token stop)
+{
+    try {
+        if (read_game_record(source, ordinal) != game.original) throw std::runtime_error("the game has changed in the database");
+        auto data = std::make_unique<GameEditor::Data>();
+        data->source = source;
+        data->ordinal = ordinal;
+        data->original = game.original;
+        data->load(game.edited, stop);
+        return std::shared_ptr<GameEditor>(new GameEditor(std::move(data)));
+    } catch (const std::exception& error) {
+        return std::unexpected(error.what());
+    }
+}
+
+std::expected<void, std::string> store_unsaved_game(const UnsavedGame& game, const std::filesystem::path& destination)
+{
+    try {
+        GameEditor::Data{}.load(game.edited, {}); // Throws when it is not a complete game.
+        DatabaseWriter output(destination, Durability::cached);
+        const std::uint64_t size = game.edited.size();
+        output.append(game.edited, std::span(&size, 1));
+        (void)output.finish();
+        return {};
     } catch (const std::exception& error) {
         return std::unexpected(error.what());
     }
@@ -216,27 +274,22 @@ std::expected<std::shared_ptr<GameEditor>, std::string> open_game_editor(
 std::expected<void, std::string> GameEditor::save(std::stop_token stop)
 {
     try {
-        Game game;
-        game.tags = data_->tags;
-        game.result = data_->result;
-        const auto length = data_->main_length();
-        if (length != data_->saved_main_length) {
-            for (auto& [name, value] : game.tags) {
-                if (name == "PlyCount") value = std::to_string(length);
-            }
-        }
-        const auto& root = node(0);
-        for (const auto& item : root.after) game.events.push_back(annotation_event(item));
-        if (!root.children.empty()) data_->write_line(game, root.children.front(), true, 0, stop);
-        game.result_index = static_cast<std::uint32_t>(game.events.size());
-        game.events.insert(game.events.end(), data_->epilogue.begin(), data_->epilogue.end());
-        if (game.events.size() > max_game_events) throw std::runtime_error("game exceeds the event limit");
+        auto game = data_->build(stop);
         auto replacement = encode_game_record(game);
         replace_game_record(data_->source, data_->ordinal, data_->original, replacement, stop);
         data_->original = std::move(replacement);
         data_->tags = std::move(game.tags);
-        data_->saved_main_length = length;
+        data_->saved_main_length = data_->main_length();
         return {};
+    } catch (const std::exception& error) {
+        return std::unexpected(error.what());
+    }
+}
+
+std::expected<UnsavedGame, std::string> GameEditor::unsaved() const
+{
+    try {
+        return UnsavedGame{data_->original, encode_game_record(data_->build({}))};
     } catch (const std::exception& error) {
         return std::unexpected(error.what());
     }

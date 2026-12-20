@@ -42,7 +42,8 @@ struct GameHeaders {
 [[nodiscard]] std::expected<std::uint64_t, std::string> save_databases(
     std::span<const std::filesystem::path> sources, const std::filesystem::path& destination, std::stop_token stop = {});
 
+// Flush the file to the disk when the sources are going to be deleted. It takes as long as the disk needs to write it.
 [[nodiscard]] std::expected<std::uint64_t, std::string> export_databases(
-    std::span<const std::filesystem::path> sources, const std::filesystem::path& destination, std::stop_token stop = {});
+    std::span<const std::filesystem::path> sources, const std::filesystem::path& destination, std::stop_token stop = {}, bool flush = false);
 
 }

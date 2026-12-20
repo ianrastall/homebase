@@ -1,8 +1,9 @@
 #pragma once
 
 #include <QProcess>
-#include <QTemporaryDir>
 #include <QTimer>
+
+#include <ocdb/staging_folder.hpp>
 
 #include <memory>
 #include <thread>
@@ -30,7 +31,7 @@ private:
 
     QProcess process_;
     QTimer timeout_;
-    std::unique_ptr<QTemporaryDir> staging_;
+    std::unique_ptr<StagingFolder> staging_;
     QString destination_;
     QString stopped_;
     std::jthread stagingWorker_;

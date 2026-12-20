@@ -6,7 +6,7 @@ Homebase is a free, open-source desktop workspace for chess databases, game anal
 
 Run `HomebaseSetup.exe` on 64-bit Windows 10 (version 1809 or later) or Windows 11. Setup installs for the current user, in `D:\Homebase` when drive D exists and otherwise in `%LOCALAPPDATA%\Programs\Homebase`, and creates a **Homebase** Start-menu shortcut. Upgrades keep the existing folder and your settings. Open that shortcut to launch the app. To keep it on the taskbar, right-click the running Homebase icon and choose **Pin to taskbar**.
 
-In **Databases**, select **Import PGN** and choose a `.pgn` file. The Jobs panel displays the games processed, bytes read, and import rate. Each successful import adds games to the session **Clipbase** and opens its Games tab on the newest page. Choose **File → Save Clipbase as Database** for an `.ocdb` copy or **Export Clipbase as PGN**. Clipbase itself is temporary and closes with Homebase. **Import PGN with Encoding** lets you select a specific encoding when needed.
+In **Databases**, select **Import PGN** and choose a `.pgn` file. The Jobs panel displays the games processed, bytes read, and import rate. Each successful import adds games to the session **Clipbase** and opens its Games tab on the newest page. Choose **File → Save Clipbase as Database** for an `.ocdb` copy or **Export Clipbase as PGN**. Clipbase itself is temporary and closes with Homebase. If Homebase ends early, see [Unsaved work after a crash](#unsaved-work-after-a-crash). **Import PGN with Encoding** lets you select a specific encoding when needed.
 
 The CLI can import directly into a named database and reopen it for PGN export.
 
@@ -44,6 +44,28 @@ The **Explorer** lists the main line and nested variations. Select a line to jum
 Choose **File → Save Game** or press **Ctrl+S** to save edits to the open game in its database or Clipbase batch. To keep Clipbase edits after exiting Homebase, save Clipbase as a database or export it as PGN. Back up the entire `.ocdb` folder, including its `edits` subfolder. Homebase versions before 0.8.0 read the original game records in folders with saved edits. Export PGN from 0.8.0 or later to exchange the edited games.
 
 In the Board's **Survey** tab, choose **Open Book** to see the moves and weights from a Polyglot book at the current standard-chess position. After moving the board to a different position, select **Use Board Position** to look it up. **Export PGN Survey** saves the book lines from the position shown in the tab.
+
+## Check and compact databases
+
+Select a saved database in **Databases** and use the **Database** menu.
+
+- **Check Database** reads every game, replays its moves and compares the files with the checksums that Homebase stores when it writes a database. **Check Results** lists the problems. A database from a version before 0.18.0 gets checksums at its first check without problems.
+- **Copy Readable Games…** saves the games that can still be read from a damaged database to a new one. A damaged database stays in the list, so you can check and copy it even if its games do not open.
+- **Compact Database** merges the games you saved from the Board into the main files. Sorting and searching then take as long as before the edits. It needs free space for a second copy of the database. If it is interrupted, the database stays complete.
+
+```powershell
+ocdb-cli check games.ocdb
+ocdb-cli compact games.ocdb
+ocdb-cli copy-readable games.ocdb readable.ocdb
+```
+
+`check` and `copy-readable` return 1 when a game has a problem or was left out.
+
+## Unsaved work after a crash
+
+Homebase keeps a copy of Clipbase, the unsaved game on the Board and the unsaved changes in PGN Source while it runs. If it ends before you save them, for example because of a crash, a restart of Windows or an upgrade, the Databases window offers them at the next start. **Restore Work** brings them back, and **Discard Work…** deletes them. Closing Homebase normally deletes the copy.
+
+If a game has changed in its database in the meantime, the unsaved version is added to the end of Clipbase. If a PGN file has changed, the edited games open in PGN Source as a separate file. Changes made in the last second before a crash can be missing, and on a very large game up to the last minute.
 
 ## Opening tree
 
@@ -166,6 +188,6 @@ ctest --preset windows-msvc-release
 
 Use `windows-msvc-debug` for the Debug build. `build\<preset>\bin` holds the app, the docking DLL, the CLI, the C ABI DLL and the tests. The suite covers the Qt-free core, the C ABI from a C caller, the CLI, the view models, an offscreen desktop smoke test, and the Titania style check.
 
-`.\installer\build.ps1` writes `HomebaseSetup.exe` to the project root after a Release build and keeps a copy in `build\installer`. Setup includes the Qt and MSVC runtimes and license notices. `.\installer\test.ps1` installs it into a temporary folder, checks the Start shortcut and application ID, runs the installed app and CLI without the Qt SDK, and uninstalls; it refuses to run while Homebase is installed.
+`.\installer\build.ps1` writes `HomebaseSetup.exe` to the project root after a Release build and keeps a copy in `build\installer`. Setup includes the Qt and MSVC runtimes and license notices. `.\installer\test.ps1` installs it into a temporary folder, checks the Start shortcut and application ID, runs the installed app and CLI without the Qt SDK, and uninstalls; it refuses to run while Homebase is installed. `.\installer\test-upgrade.ps1` upgrades a copy of the installed release under a separate name while its app is open, and checks that unsaved work, settings and data remain. Close Homebase before you run it.
 
 See [architecture](docs/architecture.md), [handoff](HANDOFF.md), and [third-party dependencies](THIRD_PARTY.md). Homebase source is licensed under [GPL-3.0-only](LICENSE).

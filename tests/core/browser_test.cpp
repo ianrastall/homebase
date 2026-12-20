@@ -463,7 +463,7 @@ TEST_CASE("Saved position indexes are reused, checked against their database and
         const auto cancelled = chesscore::PositionIndex::build(sources, stop.get_token(),
             [&](auto, auto) { stop.request_stop(); }, 1);
         CHECK_FALSE(cancelled);
-        CHECK(std::ranges::distance(fs::directory_iterator(source.path)) == 3);
+        CHECK(std::ranges::distance(fs::directory_iterator(source.path)) == 4);
     }
     SECTION("A saved index is used without rebuilding it")
     {

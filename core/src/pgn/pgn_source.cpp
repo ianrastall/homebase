@@ -1098,10 +1098,10 @@ std::expected<bool, std::string> PgnSource::save(const fs::path& destination, st
         auto name = destination.filename();
         name += ".homebase-save";
         staging = folder / name;
-        if (fs::exists(staging)) {
-            auto left = std::move(staging);
+        // An interrupted save left it. While another save is writing it, Windows refuses to delete it.
+        if (std::error_code left; fs::remove(staging, left), left) {
             staging.clear();
-            throw std::runtime_error("an unfinished save is in the way: " + left.string());
+            throw std::system_error(left, "another save of this file is running, or its unfinished copy cannot be deleted");
         }
 #ifdef _WIN32
         const auto output = CreateFileW(staging.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);

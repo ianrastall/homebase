@@ -1,4 +1,10 @@
-add_library(chesscore STATIC src/version.cpp src/db/database.cpp src/db/catalog_builder.cpp src/db/rating_builder.cpp src/db/crosstable_builder.cpp src/db/player_names.cpp src/pgn/pgn.cpp src/pgn/source_game.cpp src/pgn/source_tags.cpp src/pgn/pgn_source.cpp src/game/game.cpp
+# A mapped file raises a Windows exception when its drive fails or goes away. With /EHa it unwinds like any other
+# error, so a job ends with a message. The read mapping in database.cpp translates it.
+if(MSVC)
+    string(REPLACE "/EHsc" "/EHa" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+endif()
+
+add_library(chesscore STATIC src/version.cpp src/db/database.cpp src/db/storage.cpp src/db/maintenance.cpp src/db/catalog_builder.cpp src/db/rating_builder.cpp src/db/crosstable_builder.cpp src/db/player_names.cpp src/pgn/pgn.cpp src/pgn/source_game.cpp src/pgn/source_tags.cpp src/pgn/pgn_source.cpp src/game/game.cpp
     src/game/game_columns.cpp src/game/game_editor.cpp src/game/uci.cpp src/game/syzygy.cpp src/book/polyglot.cpp)
 add_library(fathom STATIC third_party/fathom/tbprobe.c)
 set_source_files_properties(third_party/fathom/tbprobe.c PROPERTIES LANGUAGE CXX)

@@ -258,8 +258,7 @@ void PgnExtractProcess::start(const PgnExtractJob& job)
     cancelled_ = false;
     errors_.clear();
     pendingErrors_.clear();
-    staging_ = std::make_unique<QTemporaryDir>(
-        QFileInfo(job_.output).absoluteDir().filePath(QStringLiteral(".homebase-pgn-XXXXXX")));
+    staging_ = std::make_unique<StagingFolder>(job_.output, QStringLiteral(".homebase-pgn-"));
     if (!staging_->isValid() || !QDir(staging_->path()).mkdir(QStringLiteral("output"))) {
         complete(tr("Could not create a staging folder beside the output."));
         return;

@@ -22,6 +22,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <optional>
 #include <sstream>
 #include <vector>
 
@@ -546,6 +547,96 @@ TEST_CASE("Deleting the open database switches to Clipbase and recycles the save
     if (title != QStringLiteral("Clipbase") && pageError.isEmpty()) await(page);
     CHECK(pageError.isEmpty());
     CHECK(title == QStringLiteral("Clipbase"));
+}
+
+TEST_CASE("Workspace checks, compacts and copies a saved database")
+{
+    using Model = ocdb::WorkspaceViewModel;
+    QTemporaryDir area(QStringLiteral("ocdb-maintain-XXXXXX"));
+    REQUIRE(area.isValid());
+    const auto database = QFileInfo(area.filePath(QStringLiteral("games.ocdb"))).absoluteFilePath();
+    std::istringstream input("[White \"A\"]\n1.e4 e5 1-0\n\n[White \"B\"]\n1.d4 d5 *\n\n[White \"C\"]\n1.c4 *\n");
+    REQUIRE(chesscore::import_pgn(input, std::filesystem::path(database.toStdWString())) == 3);
+
+    Model workspace;
+    auto& board = workspace.boardGame();
+    QStringList messages;
+    bool ok = false;
+    std::optional<ocdb::DatabaseReport> report;
+    int pages = 0;
+    QObject::connect(&workspace, &Model::clipbaseOutputFinished, &workspace, [&](bool success, const QString& text) { ok = success; messages << text; });
+    QObject::connect(&workspace, &Model::databaseReported, &workspace, [&](const ocdb::DatabaseReport& value) { report = value; });
+    QObject::connect(&workspace, &Model::gameTablePageReady, &workspace, [&] { ++pages; });
+    const auto waitFor = [&](auto done) {
+        QEventLoop loop;
+        QTimer check;
+        QObject::connect(&check, &QTimer::timeout, &loop, [&] { if (done()) loop.quit(); });
+        check.start(5);
+        QTimer::singleShot(10000, &loop, &QEventLoop::quit);
+        if (!done()) loop.exec();
+        INFO(messages.join(u'\n').toStdString());
+        REQUIRE(done());
+    };
+    const auto finished = [&](qsizetype count) { return [&, count] { return messages.size() == count && !workspace.importing(); }; };
+
+    workspace.openGameDatabase(database);
+    waitFor([&] { return pages == 1; });
+    workspace.openGameOnBoard(1);
+    waitFor([&] { return board.editorReady(); });
+    board.last();
+    REQUIRE(board.setComment(-1, QStringLiteral("Edited")));
+    workspace.saveBoardGame();
+    waitFor([&] { return pages == 2 && !board.saving() && !board.modified(); });
+
+    workspace.checkDatabase(database);
+    waitFor(finished(1));
+    REQUIRE(ok);
+    REQUIRE(report);
+    CHECK(report->problems.isEmpty());
+    CHECK(report->summary.contains(QStringLiteral("1 edited games")));
+
+    REQUIRE(board.setComment(-1, QStringLiteral("Second")));
+    workspace.compactDatabase(database);
+    QString status;
+    QObject::connect(&board, &ocdb::GamePreviewViewModel::saveStatus, &workspace, [&](const QString& text) { status = text; });
+    workspace.saveBoardGame();
+    CHECK(status.startsWith(QStringLiteral("Wait until")));
+    waitFor(finished(2));
+    CHECK(ok);
+    CHECK(messages.back().startsWith(QStringLiteral("Merged 1")));
+    CHECK_FALSE(QFileInfo::exists(database + QStringLiteral("/edits")));
+    CHECK(board.modified());
+    workspace.saveBoardGame();
+    waitFor([&] { return !board.saving() && !board.modified(); });
+    CHECK(QFileInfo::exists(database + QStringLiteral("/edits/1.bin")));
+
+    QFile moves(database + QStringLiteral("/moves.dat"));
+    REQUIRE(moves.open(QIODevice::ReadWrite));
+    REQUIRE(moves.write("\xff\xff\xff\xff") == 4);
+    moves.close();
+    workspace.checkDatabase(database);
+    waitFor(finished(3));
+    CHECK(ok);
+    REQUIRE_FALSE(report->problems.isEmpty());
+    CHECK(std::ranges::any_of(report->problems, [](const auto& problem) { return problem.game == 1; }));
+    const auto copy = area.filePath(QStringLiteral("copy.ocdb"));
+    workspace.copyReadableGames(database, copy);
+    waitFor(finished(4));
+    CHECK(ok);
+    CHECK(messages.back().contains(QStringLiteral("Copied 2 games")));
+    // A damaged database does not open, but the list has to show it, so that it can be checked.
+    QString listed;
+    QString failure;
+    QObject::connect(&workspace, &Model::databaseReady, &workspace, [&](const QString& path) { listed = path; });
+    QObject::connect(&workspace, &Model::gameTablePageReady, &workspace, [&](quint64, const QList<QStringList>&, const QString& error) { failure = error; });
+    workspace.openGameDatabase(database);
+    waitFor([&] { return !failure.isEmpty(); });
+    CHECK(listed == database);
+    CHECK(failure.contains(QStringLiteral("Check Database")));
+    CHECK(chesscore::open_game_source(std::filesystem::path(copy.toStdWString()))->games == 2);
+    workspace.copyReadableGames(database, copy);
+    waitFor(finished(5));
+    CHECK_FALSE(ok);
 }
 
 TEST_CASE("Opening Tree follows the Board, shows matching Clipbase games and invalidates saved positions")

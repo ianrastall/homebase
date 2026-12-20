@@ -309,3 +309,35 @@ Release timings on the 16-thread workstation, in the window, with the files in t
 - The importer now shares its tokenizer with the editor. In 30 alternating imports of Super Cuba the median was 849 ms, against 833 ms for 0.16.0. Single runs vary by about 10 percent.
 
 Debug and Release passed all six checks, including the Ordo and pgn-extract integration tests, and headless Release passed all three. `HomebaseSetup.exe` in the project root upgraded `D:\Homebase` from 0.16.0 to 0.17.0. The installed app passed its native smoke check with the Qt SDK off `PATH` and launched from Start. The window was checked in offscreen renders and by tests, not by hand in the installed app. Files over 10 GB were not tested; the largest was 3.2 GB.
+
+## 0.18.0 Hardening
+
+Databases can be checked, compacted and copied without their damaged games. Unsaved work survives a crash, a restart of Windows and an upgrade. The design is in `docs/architecture.md` under "Integrity and recovery". The CLI has three new commands: `check`, `compact` and `copy-readable`. The storage format stays at version 1, with the new optional file `checksums.bin`.
+
+Release timings on the 16-thread workstation, with the databases on the D: hard disk and warm file caches. TWIC is the collection used for 0.17.0 without its 96 unreadable games.
+
+| Step | TWIC, 3,634,619 games | Super Cuba, 228,707 games |
+| --- | --- | --- |
+| Check a database | 4.5 to 4.9 s | 0.29 to 0.41 s |
+| Sort without saved edits | 0.5 s | 80 ms |
+| Sort with saved edits | 0.97 to 1.8 s (10,000 edits) | 0.29 s (5,000 edits) |
+| Sort after compaction | 0.51 to 0.57 s | 80 ms |
+| Compact | 40 s (10,000 edits) | 8.2 s (5,000 edits) |
+| Copy the readable games | 39 s | 4.2 s |
+
+Compared with 0.17.0:
+
+- Five alternating imports of Super Cuba with the CLI took 0.86 to 1.06 s, against 0.87 to 2.35 s. Exports took 0.86 to 1.01 s, against 0.92 to 1.08 s.
+- TWIC imports vary with the hard disk: 15.0 to 19.0 s in four runs, against 12.1 to 17.8 s. On the SSD, three of four pairs were within 0.3 s of each other, at about 12 s. One 0.18.0 run took 35 s, with no cause found; that drive had under 3 GB free.
+- Work that is flushed to the disk before it counts as finished takes longer. Writing the Super Cuba database took 3.5 to 4.1 s with the flush and 0.9 s without it, and the PGN export 7.2 to 7.8 s instead of about 1 s. This applies to saving and exporting Clipbase, normalizing names and compaction, not to imports or the CLI's `export`.
+
+Checks:
+
+- Simulated read errors during a sort, a filter and a position search on TWIC each gave an error message, and the next sort worked.
+- The Release build was killed, ended with the messages that Windows sends when a session ends, and left running after a cancelled shutdown, each time with Clipbase games, an edited Board game and PGN edits. All of the work could be restored after the first two, and the app behaved normally after the third. Windows itself was not restarted, and power was not cut.
+- `installer\test-upgrade.ps1` upgraded 0.17.0 to 0.18.0 while the app was open, then reinstalled over an app with unsaved work. Setup closed the app, the new version offered the work again, and uninstalling kept settings and data. 0.17.0 and earlier do not keep unsaved work, so save it before the first upgrade to 0.18.0.
+- The check report was viewed in the built app with a database that had three damaged games.
+
+Debug and Release passed all six checks and headless Release passed all three. `HomebaseSetup.exe` in the project root upgraded `D:\Homebase` from 0.17.0 to 0.18.0. The installed app passed its native smoke check with the Qt SDK off `PATH`, launched from Start and closed normally.
+
+Phase 9 is complete.

@@ -7,6 +7,7 @@
 #include <chesscore/opening_tree.hpp>
 
 #include <chesscore/game_table.hpp>
+#include <chesscore/maintenance.hpp>
 #include <chesscore/player_names.hpp>
 
 #include <QCoreApplication>
@@ -14,6 +15,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QLocale>
 
 #include <algorithm>
 #include <optional>
@@ -28,6 +30,21 @@ using Work = WorkspaceViewModel::GameTableWork;
 QString absoluteDatabasePath(const QString& path)
 {
     return QDir::cleanPath(QFileInfo(path).absoluteFilePath());
+}
+
+QString sentence(QString text)
+{
+    if (!text.isEmpty()) text[0] = text.at(0).toUpper();
+    return text.endsWith(u'.') ? text : text + u'.';
+}
+
+QList<DatabaseReport::Problem> problemList(const std::vector<chesscore::DatabaseProblem>& problems)
+{
+    QList<DatabaseReport::Problem> list;
+    list.reserve(static_cast<qsizetype>(problems.size()));
+    for (const auto& problem : problems)
+        list.push_back({problem.game ? std::optional<quint64>(*problem.game + 1) : std::nullopt, sentence(QString::fromUtf8(problem.message))});
+    return list;
 }
 
 struct Filter {
@@ -63,6 +80,7 @@ struct Result {
     QString error;
     std::vector<chesscore::GameReference> references;
     std::optional<chesscore::GameSource> opened;
+    bool damaged = false; // A database is there, but it does not open.
     std::shared_ptr<const chesscore::GameSelection> selection;
     std::shared_ptr<const chesscore::GameOrder> order;
 };
@@ -129,8 +147,8 @@ struct WorkspaceViewModel::GameTableState {
     }
 };
 
-WorkspaceViewModel::WorkspaceViewModel(QObject* parent)
-    : QObject(parent), clipbase_(QDir::temp().filePath(QStringLiteral("Homebase-Clipbase-XXXXXX"))),
+WorkspaceViewModel::WorkspaceViewModel(QObject* parent, const QString& sessions)
+    : QObject(parent), session_(std::make_unique<SessionStore>(sessions)),
       gameTable_(std::make_unique<GameTableState>()), catalog_(std::make_unique<GameCatalogViewModel>()),
       preview_(std::make_unique<GamePreviewViewModel>()), boardGame_(std::make_unique<GamePreviewViewModel>()),
       openingTree_(std::make_unique<OpeningTreeViewModel>(*boardGame_)), ratings_(std::make_unique<RatingsViewModel>()),
@@ -139,6 +157,24 @@ WorkspaceViewModel::WorkspaceViewModel(QObject* parent)
     connect(this, &WorkspaceViewModel::importingChanged, this, [this](bool busy) {
         if (!busy) importTournamentGames();
     }, Qt::QueuedConnection);
+    connect(session_.get(), &SessionStore::earlierFound, this, [this](const std::vector<EarlierSession>& found) {
+        earlier_ = found;
+        emit earlierSessionChanged();
+    });
+    // A copy at most this long after a change. The delay grows with the time that a copy takes.
+    boardCopyDelay_.setSingleShot(true);
+    boardCopyDelay_.setInterval(1000);
+    connect(&boardCopyDelay_, &QTimer::timeout, this, &WorkspaceViewModel::copyBoard);
+    const auto copyLater = [this] {
+        if (!boardCopyDelay_.isActive() && (boardCopied_ || boardGame_->modified())) boardCopyDelay_.start();
+    };
+    connect(boardGame_.get(), &GamePreviewViewModel::editorChanged, this, copyLater);
+    connect(boardGame_.get(), &GamePreviewViewModel::gameChanged, this, copyLater);
+    connect(boardGame_.get(), &GamePreviewViewModel::restored, this, [this](bool ok, const QByteArray& state) {
+        if (ok) return;
+        unsavedGames_.push_back(state);
+        storeUnsavedGames();
+    });
     connect(boardGame_.get(), &GamePreviewViewModel::gameSaved, this, [this](const QString& path) {
         auto& table = *gameTable_;
         const auto directory = absoluteDatabasePath(path);
@@ -271,7 +307,8 @@ void WorkspaceViewModel::resolveBoardReplacement(bool discard)
 
 void WorkspaceViewModel::saveBoardGame()
 {
-    if (deletingDatabase_.isEmpty()) boardGame_->save();
+    if (compacting_) emit boardGame_->saveStatus(tr("Wait until the database is compacted, or cancel it. Your changes are kept."));
+    else if (deletingDatabase_.isEmpty()) boardGame_->save();
 }
 
 void WorkspaceViewModel::deleteDatabase(const QString& directory)
@@ -320,6 +357,117 @@ void WorkspaceViewModel::deleteDatabase(const QString& directory)
         deletingDatabase_.clear();
         emit clipbaseOutputFinished(false, QString::fromUtf8(error.what()));
     }
+}
+
+void WorkspaceViewModel::startDatabaseJob(const QString& started, const QString& failed, const QString& cancelled, DatabaseJob job)
+{
+    try {
+        importWorker_ = std::jthread([this, failed, cancelled, job = std::move(job)](std::stop_token stop) {
+            std::function<QString()> complete;
+            QString message;
+            try {
+                QElapsedTimer timer;
+                timer.start();
+                qint64 lastUpdate = -100;
+                complete = job(stop, [&](std::uint64_t done, std::uint64_t total) {
+                    if (timer.elapsed() - lastUpdate < 100) return;
+                    lastUpdate = timer.elapsed();
+                    QMetaObject::invokeMethod(this, [this, done, total] { emit jobProgress(done, total); }, Qt::QueuedConnection);
+                });
+            } catch (const std::exception& error) {
+                message = stop.stop_requested() ? cancelled : failed + u' ' + sentence(QString::fromUtf8(error.what()));
+            }
+            QMetaObject::invokeMethod(this, [this, complete = std::move(complete), message] {
+                importing_ = compacting_ = false;
+                const auto text = complete ? complete() : message;
+                emit importingChanged(false);
+                emit clipbaseOutputFinished(static_cast<bool>(complete), text);
+            }, Qt::QueuedConnection);
+        });
+        importing_ = true;
+        emit jobStarted(started);
+        emit importingChanged(true);
+    } catch (const std::exception& error) {
+        compacting_ = false;
+        emit clipbaseOutputFinished(false, QString::fromUtf8(error.what()));
+    }
+}
+
+void WorkspaceViewModel::checkDatabase(const QString& directory)
+{
+    if (importing_ || directory.isEmpty()) return;
+    const auto path = absoluteDatabasePath(directory);
+    const auto name = QFileInfo(path).fileName();
+    startDatabaseJob(tr("Checking %1…").arg(name), tr("Could not check %1.").arg(name), tr("The check was cancelled."),
+        [this, path, name](std::stop_token stop, const auto& progress) -> std::function<QString()> {
+            const auto check = chesscore::check_database(std::filesystem::path(path.toStdWString()), stop, progress);
+            if (!check) throw std::runtime_error(check.error());
+            return [this, path, name, check = *check] {
+                const QLocale locale;
+                if (check.index_removed && gameTable_->displays(path)) openingTree_->refresh();
+                QStringList text;
+                if (check.problem_count == 0) {
+                    text << tr("No problems found in %1 games.").arg(locale.toString(check.games));
+                    if (check.recorded) text << tr("The database had no checksums. They have been added for the next check.");
+                } else {
+                    text << tr("%1 problems found in %2 games.").arg(locale.toString(check.problem_count), locale.toString(check.games));
+                    if (check.damaged_games != 0)
+                        text << tr("%1 games cannot be read. Copy Readable Games saves the others to a new database.").arg(locale.toString(check.damaged_games));
+                    if (check.problem_count > chesscore::maximum_problems)
+                        text << tr("The first %1 are listed.").arg(locale.toString(static_cast<quint64>(chesscore::maximum_problems)));
+                }
+                if (check.index_removed) text << tr("The position index was wrong and has been removed. The Opening Tree builds it again.");
+                if (check.edited != 0) text << tr("%1 edited games are stored separately. Compact Database merges them.").arg(locale.toString(check.edited));
+                emit databaseReported({path, text.join(u' '), problemList(check.problems)});
+                return check.problem_count == 0 ? tr("No problems found in %1.").arg(name)
+                    : tr("%1 problems found in %2.").arg(locale.toString(check.problem_count), name);
+            };
+        });
+}
+
+void WorkspaceViewModel::compactDatabase(const QString& directory)
+{
+    if (importing_ || directory.isEmpty() || gameTable_->working || boardGame_->saving()) return;
+    const auto path = absoluteDatabasePath(directory);
+    const auto name = QFileInfo(path).fileName();
+    const bool displayed = gameTable_->displays(path);
+    if (displayed) openingTree_->cancel(); // Windows does not replace a folder while its files are read.
+    compacting_ = true;
+    startDatabaseJob(tr("Compacting %1…").arg(name), tr("Could not compact %1.").arg(name), tr("Compaction was cancelled. The database is unchanged."),
+        [this, path, name, displayed](std::stop_token stop, const auto& progress) -> std::function<QString()> {
+            const auto result = chesscore::compact_database(std::filesystem::path(path.toStdWString()), stop, progress);
+            if (!result) throw std::runtime_error(result.error());
+            return [this, path, name, displayed, result = *result] {
+                if (displayed) openingTree_->refresh();
+                if (result.merged == 0) return tr("%1 is already compact.").arg(name);
+                emit databaseReady(path, result.games);
+                const QLocale locale;
+                return tr("Merged %1 edited games in %2. Size: %3, was %4.").arg(locale.toString(result.merged), name,
+                    locale.formattedDataSize(static_cast<qint64>(result.bytes_after), 1), locale.formattedDataSize(static_cast<qint64>(result.bytes_before), 1));
+            };
+        });
+}
+
+void WorkspaceViewModel::copyReadableGames(const QString& directory, const QString& destination)
+{
+    if (importing_ || directory.isEmpty() || destination.isEmpty()) return;
+    const auto path = absoluteDatabasePath(directory);
+    const auto name = QFileInfo(path).fileName();
+    startDatabaseJob(tr("Copying the readable games of %1…").arg(name), tr("Could not copy the games of %1.").arg(name), tr("Copying was cancelled. No database was created."),
+        [this, path, destination](std::stop_token stop, const auto& progress) -> std::function<QString()> {
+            const auto result = chesscore::salvage_database(std::filesystem::path(path.toStdWString()),
+                std::filesystem::path(destination.toStdWString()), stop, progress);
+            if (!result) throw std::runtime_error(result.error());
+            return [this, path, destination, result = *result] {
+                const QLocale locale;
+                auto text = tr("Copied %1 games to %2.").arg(locale.toString(result.games), QFileInfo(destination).fileName());
+                if (result.skipped != 0) text += u' ' + tr("%1 games could not be read.").arg(locale.toString(result.skipped));
+                if (result.restored != 0) text += u' ' + tr("%1 games were copied without their last edit, which could not be read.").arg(locale.toString(result.restored));
+                emit databaseReady(destination, result.games);
+                emit databaseReported({path, text, problemList(result.problems)});
+                return text;
+            };
+        });
 }
 
 bool WorkspaceViewModel::canProcessPlayerNames() const
@@ -526,6 +674,7 @@ void WorkspaceViewModel::runGameTableRequest()
                 }
             } catch (const std::exception& error) {
                 result.error = stop.stop_requested() ? tr("Operation cancelled.") : QString::fromUtf8(error.what());
+                result.damaged = !request.open.isEmpty() && QFileInfo::exists(request.open + QStringLiteral("/games.idx"));
             }
             QMetaObject::invokeMethod(this, [this, request = std::move(request), result = std::move(result), stop]() mutable {
                 auto& data = *gameTable_;
@@ -560,6 +709,10 @@ void WorkspaceViewModel::runGameTableRequest()
                         if (!request.open.isEmpty()) emit databaseReady(request.open, result.sourceGames);
                     } else {
                         result.rows.clear();
+                        // In the list it can be checked.
+                        if (result.damaged && !stop.stop_requested()) emit databaseReady(request.open, result.opened ? result.opened->games : 0);
+                        if (!stop.stop_requested() && (result.damaged || (request.open.isEmpty() && data.saved)))
+                            result.error = tr("%1 Check Database in the Databases window finds damaged games.").arg(sentence(result.error));
                         data.column = data.displayedColumn;
                         data.descending = data.displayedDescending;
                         data.clipbaseRequested = !data.saved;

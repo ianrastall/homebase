@@ -8,7 +8,10 @@
 #include "crosstable_builder.hpp"
 #include "rating_builder.hpp"
 #include "game_record.hpp"
+#include "maintenance.hpp"
 #include "ordered_jobs.hpp"
+#include "position_file.hpp"
+#include "storage.hpp"
 #include "text_order.hpp"
 #include "game/board_position.hpp"
 #include "game/game_columns.hpp"
@@ -30,7 +33,6 @@
 #include <memory>
 #include <numeric>
 #include <optional>
-#include <random>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -43,10 +45,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#else
-#include <fcntl.h>
-#include <sys/file.h>
-#include <unistd.h>
+#include <eh.h>
 #endif
 
 namespace chesscore {
@@ -54,482 +53,6 @@ namespace {
 
 using namespace detail;
 namespace fs = std::filesystem;
-
-constexpr std::string_view magic = "OCDBP2\r\n";
-constexpr std::uint32_t format_version = 1;
-constexpr std::uint64_t index_record_size = 16;
-
-template<std::unsigned_integral Integer>
-void append_integer(std::string& bytes, Integer value)
-{
-    std::array<char, sizeof(Integer)> encoded;
-    for (std::size_t i = 0; i < sizeof(Integer); ++i) {
-        encoded[i] = static_cast<char>((static_cast<std::uint64_t>(value) >> (8 * i)) & 0xff);
-    }
-    bytes.append(encoded.data(), encoded.size());
-}
-
-void append_string(std::string& bytes, std::string_view value)
-{
-    if (value.size() > max_game_bytes || bytes.size() + value.size() > max_game_bytes) {
-        throw std::runtime_error("binary game exceeds the byte limit");
-    }
-    append_integer(bytes, static_cast<std::uint32_t>(value.size()));
-    bytes.append(value);
-}
-
-class Bytes {
-public:
-    explicit Bytes(std::string_view data) : data_(data) {}
-
-    [[nodiscard]] std::string_view read(std::size_t length)
-    {
-        if (length > data_.size()) {
-            throw std::runtime_error("truncated binary record");
-        }
-        const auto prefix = data_.substr(0, length);
-        data_.remove_prefix(length);
-        return prefix;
-    }
-
-    template<std::unsigned_integral Integer>
-    [[nodiscard]] Integer integer()
-    {
-        const auto bytes = read(sizeof(Integer));
-        std::uint64_t value = 0;
-        for (std::size_t i = 0; i < bytes.size(); ++i) {
-            value |= static_cast<std::uint64_t>(static_cast<unsigned char>(bytes[i])) << (8 * i);
-        }
-        return static_cast<Integer>(value);
-    }
-
-    [[nodiscard]] std::string text() { return std::string(read(integer<std::uint32_t>())); }
-    [[nodiscard]] bool empty() const noexcept { return data_.empty(); }
-    [[nodiscard]] std::string_view remaining() const noexcept { return data_; }
-
-private:
-    std::string_view data_;
-};
-
-void encode(const Game& game, std::string& body)
-{
-    body.clear();
-    append_integer(body, static_cast<std::uint32_t>(game.tags.size()));
-    append_integer(body, static_cast<std::uint8_t>(game.result));
-    append_integer(body, game.result_index);
-    for (const auto& [name, value] : game.tags) {
-        append_string(body, name);
-        append_string(body, value);
-    }
-    for (const auto& event : game.events) {
-        if (event.kind == EventKind::move) {
-            append_integer(body, event.value);
-        } else {
-            append_integer(body, static_cast<std::uint8_t>(event.kind));
-            if (event.kind == EventKind::nag) {
-                append_integer(body, event.value);
-            } else if (event.kind == EventKind::comment || event.kind == EventKind::line_comment) {
-                append_string(body, event.text);
-            }
-        }
-    }
-    if (body.size() > max_game_bytes) {
-        throw std::runtime_error("binary game exceeds the byte limit");
-    }
-}
-
-Game read_game_header(Bytes& bytes)
-{
-    const auto tag_count = bytes.integer<std::uint32_t>();
-    const auto result = bytes.integer<std::uint8_t>();
-    if (result > static_cast<std::uint8_t>(Result::draw) || tag_count > max_game_events) {
-        throw std::runtime_error("invalid binary game header");
-    }
-    Game game;
-    game.result = static_cast<Result>(result);
-    game.result_index = bytes.integer<std::uint32_t>();
-    for (std::uint32_t i = 0; i < tag_count; ++i) {
-        auto name = bytes.text();
-        game.tags.emplace_back(std::move(name), bytes.text());
-    }
-    return game;
-}
-
-struct EventView {
-    EventKind kind;
-    std::uint16_t value = 0;
-    std::string_view text{};
-};
-
-EventView read_game_event(Bytes& bytes)
-{
-    const auto code = bytes.integer<std::uint8_t>();
-    if ((code & 1) == 0) {
-        const auto high = bytes.integer<std::uint8_t>();
-        return {EventKind::move, static_cast<std::uint16_t>(code | (high << 8))};
-    }
-    const auto kind = static_cast<EventKind>(code);
-    switch (kind) {
-    case EventKind::comment:
-    case EventKind::line_comment: return {kind, 0, bytes.read(bytes.integer<std::uint32_t>())};
-    case EventKind::nag: return {kind, bytes.integer<std::uint16_t>()};
-    case EventKind::branch:
-    case EventKind::end_branch: return {kind};
-    default: throw std::runtime_error("unknown binary game event");
-    }
-}
-
-Game decode(std::string_view body, bool headers_only = false)
-{
-    Bytes bytes(body);
-    auto game = read_game_header(bytes);
-    if (headers_only) {
-        return game;
-    }
-    // Moves take two bytes, so this covers typical games without regrowth.
-    game.events.reserve(std::min(body.size() / 2, static_cast<std::size_t>(max_game_events)));
-    while (!bytes.empty()) {
-        if (game.events.size() == max_game_events) {
-            throw std::runtime_error("binary game exceeds the event limit");
-        }
-        const auto event = read_game_event(bytes);
-        game.events.push_back({event.kind, event.value, 0, std::string(event.text)});
-    }
-    if (game.result_index > game.events.size()) {
-        throw std::runtime_error("invalid binary result position");
-    }
-    for (std::size_t i = game.result_index; i < game.events.size(); ++i) {
-        if (game.events[i].kind != EventKind::comment && game.events[i].kind != EventKind::line_comment) {
-            throw std::runtime_error("non-comment event after binary game result");
-        }
-    }
-    return game;
-}
-
-std::ofstream create_file(const fs::path& path)
-{
-    std::ofstream file(path, std::ios::binary | std::ios::noreplace);
-    if (!file) {
-        throw std::runtime_error("cannot create " + path.filename().string());
-    }
-    file.exceptions(std::ios::failbit | std::ios::badbit);
-    return file;
-}
-
-std::ifstream open_file(const fs::path& path)
-{
-    std::ifstream file(path, std::ios::binary);
-    if (!file) {
-        throw std::runtime_error("cannot open " + path.filename().string());
-    }
-    return file;
-}
-
-void write(std::ostream& file, std::string_view bytes)
-{
-    file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-}
-
-void read(std::istream& file, char* bytes, std::size_t length)
-{
-    if (!file.read(bytes, static_cast<std::streamsize>(length))) {
-        throw std::runtime_error("truncated database file or read error");
-    }
-}
-
-// Flushes a closed file, so that renaming it over its target never publishes unwritten data.
-void flush_file(const fs::path& path)
-{
-#ifdef _WIN32
-    const auto handle = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open the staged file for flush");
-    const bool flushed = FlushFileBuffers(handle);
-    CloseHandle(handle);
-#else
-    const int handle = open(path.c_str(), O_WRONLY | O_CLOEXEC);
-    if (handle < 0) throw std::runtime_error("cannot open the staged file for flush");
-    const bool flushed = fsync(handle) == 0;
-    close(handle);
-#endif
-    if (!flushed) throw std::runtime_error("cannot flush the staged file");
-}
-
-class EditedGames {
-public:
-    explicit EditedGames(const fs::path& directory) : path_(directory / "edits")
-    {
-        std::error_code error;
-        fs::directory_iterator files(path_, error);
-        if (error == std::errc::no_such_file_or_directory) return;
-        if (error) throw fs::filesystem_error("cannot list edited games", path_, error);
-        for (const auto& file : files) {
-            if (file.path().extension() != ".bin") continue;
-            const auto name = file.path().stem().string();
-            std::uint64_t ordinal = 0;
-            const auto [end, parse_error] = std::from_chars(name.data(), name.data() + name.size(), ordinal);
-            if (parse_error == std::errc{} && end == name.data() + name.size() && name == std::to_string(ordinal)) {
-                ordinals_.insert(ordinal);
-            }
-        }
-    }
-
-    [[nodiscard]] bool contains(std::uint64_t ordinal) const
-    {
-        return !ordinals_.empty() && ordinals_.contains(ordinal);
-    }
-
-    bool read_if_edited(std::uint64_t ordinal, std::string& body) const
-    {
-        if (!contains(ordinal)) return false;
-        if (!read_record(path_, ordinal, body)) throw std::runtime_error("an edited game disappeared during the read");
-        return true;
-    }
-
-    static bool read_record(const fs::path& edits, std::uint64_t ordinal, std::string& body)
-    {
-        const auto file = edits / (std::to_string(ordinal) + ".bin");
-#ifdef _WIN32
-        // An open reader keeps the previous immutable record alive during atomic replacement.
-        const auto handle = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
-            nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-        if (handle == INVALID_HANDLE_VALUE) {
-            const auto error = GetLastError();
-            if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return false;
-            throw fs::filesystem_error("cannot open the edited game", file,
-                std::error_code(static_cast<int>(error), std::system_category()));
-        }
-        std::unique_ptr<void, decltype(&CloseHandle)> guard(handle, CloseHandle);
-        LARGE_INTEGER size{};
-        if (!GetFileSizeEx(handle, &size) || size.QuadPart <= 0 || size.QuadPart > max_game_bytes) {
-            throw std::runtime_error("invalid edited game length");
-        }
-        body.resize(static_cast<std::size_t>(size.QuadPart));
-        DWORD read_size = 0;
-        if (!ReadFile(handle, body.data(), static_cast<DWORD>(body.size()), &read_size, nullptr) || read_size != body.size()) {
-            throw std::runtime_error("cannot read the edited game");
-        }
-#else
-        if (!fs::exists(file)) return false;
-        auto stream = open_file(file);
-        stream.seekg(0, std::ios::end);
-        const auto size = stream.tellg();
-        if (size <= 0 || size > static_cast<std::streamoff>(max_game_bytes)) throw std::runtime_error("invalid edited game length");
-        body.resize(static_cast<std::size_t>(size));
-        stream.seekg(0);
-        read(stream, body.data(), body.size());
-#endif
-        return true;
-    }
-
-private:
-    fs::path path_;
-    std::unordered_set<std::uint64_t> ordinals_;
-};
-
-class FileLock {
-public:
-    explicit FileLock(const fs::path& path)
-    {
-#ifdef _WIN32
-        handle_ = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, nullptr);
-        if (handle_ == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot lock " + path.filename().string() + ". Another save may be running");
-#else
-        handle_ = open(path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0666);
-        if (handle_ < 0) throw std::runtime_error("cannot open " + path.filename().string());
-        if (flock(handle_, LOCK_EX | LOCK_NB) != 0) {
-            close(handle_);
-            throw std::runtime_error("cannot lock " + path.filename().string() + ". Another save may be running");
-        }
-#endif
-    }
-
-    FileLock(const FileLock&) = delete;
-    FileLock& operator=(const FileLock&) = delete;
-    ~FileLock()
-    {
-#ifdef _WIN32
-        CloseHandle(handle_);
-#else
-        close(handle_);
-#endif
-    }
-
-private:
-#ifdef _WIN32
-    HANDLE handle_;
-#else
-    int handle_;
-#endif
-};
-
-class StagedDatabase {
-public:
-    explicit StagedDatabase(fs::path destination)
-        : destination_(std::move(destination)), staging_(destination_)
-    {
-        if (fs::exists(destination_)) {
-            throw std::runtime_error("destination already exists");
-        }
-        staging_ += ".importing";
-        if (!fs::create_directory(staging_)) {
-            throw std::runtime_error("an import is active or an interrupted import left a .importing folder");
-        }
-    }
-
-    StagedDatabase(const StagedDatabase&) = delete;
-    StagedDatabase& operator=(const StagedDatabase&) = delete;
-
-    ~StagedDatabase()
-    {
-        if (!published_) {
-            std::error_code cleanup_error;
-            fs::remove_all(staging_, cleanup_error);
-        }
-    }
-
-    [[nodiscard]] const fs::path& path() const noexcept { return staging_; }
-
-    void publish()
-    {
-        if (fs::exists(destination_)) {
-            throw std::runtime_error("destination already exists");
-        }
-        fs::rename(staging_, destination_);
-        published_ = true;
-    }
-
-private:
-    fs::path destination_;
-    fs::path staging_;
-    bool published_ = false;
-};
-
-class DatabaseWriter {
-public:
-    explicit DatabaseWriter(const fs::path& destination)
-        : directory_(destination), index_(create_file(directory_.path() / "games.idx")),
-          moves_(create_file(directory_.path() / "moves.dat")) {}
-
-    void append(std::string_view bodies, std::span<const std::uint64_t> sizes)
-    {
-        entries_.clear();
-        entries_.reserve(sizes.size() * index_record_size);
-        for (const auto length : sizes) {
-            append_integer(entries_, offset_);
-            append_integer(entries_, length);
-            offset_ += length;
-        }
-        write(index_, entries_);
-        write(moves_, bodies);
-        count_ += sizes.size();
-    }
-
-    std::uint64_t finish()
-    {
-        moves_.close();
-        index_.close();
-        std::string header(magic);
-        append_integer(header, format_version);
-        append_integer(header, count_);
-        append_integer(header, offset_);
-        auto header_file = create_file(directory_.path() / "header.bin");
-        write(header_file, header);
-        header_file.close();
-        directory_.publish();
-        return count_;
-    }
-
-    [[nodiscard]] std::uint64_t count() const noexcept { return count_; }
-
-private:
-    StagedDatabase directory_;
-    std::ofstream index_;
-    std::ofstream moves_;
-    std::string entries_;
-    std::uint64_t count_ = 0;
-    std::uint64_t offset_ = 0;
-};
-
-class DatabaseReader {
-public:
-    explicit DatabaseReader(const fs::path& directory, bool read_edits = true)
-        : index_(open_file(directory / "games.idx")), moves_(open_file(directory / "moves.dat"))
-    {
-        auto header = open_file(directory / "header.bin");
-        std::array<char, magic.size() + sizeof(format_version) + 2 * sizeof(std::uint64_t)> header_bytes;
-        read(header, header_bytes.data(), header_bytes.size());
-        Bytes fields(std::string_view(header_bytes.data(), header_bytes.size()));
-        if (fields.read(magic.size()) != magic || fields.integer<std::uint32_t>() != format_version) {
-            throw std::runtime_error("unsupported OCDB prototype format");
-        }
-        count_ = fields.integer<std::uint64_t>();
-        moves_size_ = fields.integer<std::uint64_t>();
-        const auto index_size = fs::file_size(directory / "games.idx");
-        if (index_size % index_record_size != 0 || index_size / index_record_size != count_ ||
-            moves_size_ != fs::file_size(directory / "moves.dat")) {
-            throw std::runtime_error("database files disagree with the header");
-        }
-        if (read_edits) edits_.emplace(directory);
-    }
-
-    [[nodiscard]] std::uint64_t count() const noexcept { return count_; }
-
-    void seek(std::uint64_t game)
-    {
-        if (game >= count_) {
-            throw std::runtime_error("game is outside the database");
-        }
-        index_.seekg(static_cast<std::streamoff>(game * index_record_size));
-        const auto [offset, length] = next_entry();
-        (void)length;
-        index_.seekg(static_cast<std::streamoff>(game * index_record_size));
-        moves_.seekg(static_cast<std::streamoff>(offset));
-        offset_ = offset;
-        ordinal_ = game;
-    }
-
-    void next(std::string& body)
-    {
-        const auto [offset, length] = next_entry();
-        if (offset != offset_) {
-            throw std::runtime_error("noncontiguous game body offset");
-        }
-        body.resize(static_cast<std::size_t>(length));
-        read(moves_, body.data(), body.size());
-        offset_ += length;
-        if (edits_) edits_->read_if_edited(ordinal_, body);
-        ++ordinal_;
-    }
-
-    void finish() const
-    {
-        if (offset_ != moves_size_) {
-            throw std::runtime_error("unindexed bytes in moves.dat");
-        }
-    }
-
-private:
-    std::pair<std::uint64_t, std::uint64_t> next_entry()
-    {
-        std::array<char, index_record_size> entry;
-        read(index_, entry.data(), entry.size());
-        Bytes fields(std::string_view(entry.data(), entry.size()));
-        const auto offset = fields.integer<std::uint64_t>();
-        const auto length = fields.integer<std::uint64_t>();
-        if (offset > moves_size_ || length == 0 || length > max_game_bytes || length > moves_size_ - offset) {
-            throw std::runtime_error("invalid game body offset or length");
-        }
-        return {offset, length};
-    }
-
-    std::ifstream index_;
-    std::ifstream moves_;
-    std::uint64_t count_ = 0;
-    std::uint64_t moves_size_ = 0;
-    std::uint64_t offset_ = 0;
-    std::uint64_t ordinal_ = 0;
-    std::optional<EditedGames> edits_;
-};
 
 struct Batch {
     std::string bodies;
@@ -654,10 +177,20 @@ PgnText format_batch(const Batch& batch, std::stop_token stop)
 }
 
 #ifdef _WIN32
+// Turns a failed read of a mapped page into an error. Every thread that reads a mapping needs the translator.
+void report_read_errors()
+{
+    thread_local const auto previous = _set_se_translator([](unsigned code, EXCEPTION_POINTERS*) {
+        if (code == EXCEPTION_IN_PAGE_ERROR) throw std::runtime_error("the disk could not read the database");
+    });
+    (void)previous;
+}
+
 class ReadMapping {
 public:
     explicit ReadMapping(const fs::path& file)
     {
+        report_read_errors();
         const auto path = fs::absolute(file);
         file_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file_ == INVALID_HANDLE_VALUE) {
@@ -927,6 +460,10 @@ std::uint32_t GameOrder::ordinal(std::size_t position, bool descending) const
 std::expected<GameSource, std::string> open_game_source(const fs::path& directory)
 {
     try {
+        settle_compaction(directory);
+        if (!fs::exists(directory / "header.bin")) {
+            throw std::runtime_error(fs::exists(directory) ? "this folder is not a Homebase database" : "the database folder does not exist");
+        }
         return GameSource{directory, DatabaseReader(directory, false).count()};
     } catch (const std::exception& error) {
         return std::unexpected(error.what());
@@ -1046,7 +583,7 @@ void detail::replace_game_record(const GameSource& source, std::uint64_t ordinal
     const auto directory = source.path / "edits";
     fs::create_directory(directory);
     const auto key = std::to_string(ordinal);
-    const FileLock lock(directory / (key + ".lock"));
+    const FileLock lock(directory / (key + ".lock"), "another save of this game is running");
     if (read_game_record(source, ordinal) != original) {
         throw std::runtime_error("this game changed on disk since it was opened");
     }
@@ -1181,15 +718,6 @@ std::vector<std::size_t> find_catalog_rows(const GameCatalog& catalog, CatalogSe
 
 namespace {
 
-// Three bits in a 512-bit signature exclude most unrelated games. Collisions
-// cost a replay, never a false match.
-using Signature = std::array<std::uint64_t, 8>;
-
-void mark_position(Signature& bits, std::uint64_t key)
-{
-    for (int i = 0; i < 3; ++i, key >>= 9) bits[(key >> 6) & 7] |= std::uint64_t{1} << (key & 63);
-}
-
 bool may_contain(const Signature& bits, std::uint64_t key)
 {
     for (int i = 0; i < 3; ++i, key >>= 9) {
@@ -1299,12 +827,9 @@ bool same_position(const chess::Board& board, const chess::Board& target)
 // positions.idx: a header, then one signature per base record in database order.
 constexpr std::string_view position_magic = "OCDBPX\r\n";
 constexpr std::uint32_t position_version = 1;
-constexpr std::size_t position_header_size = 32;
 constexpr std::uint64_t position_block = 1 << 20;
 constexpr std::uint64_t max_memory_signatures = 256ULL * 1024 * 1024 / sizeof(Signature);
 static_assert(std::endian::native == std::endian::little && sizeof(Signature) == 64);
-
-fs::path position_file(const GameSource& source) { return source.path / "positions.idx"; }
 
 // Identifies the base records by sampling both files, and the position keys by hashing fixed positions.
 // A copied index or a rules library with other keys would otherwise hide matching games.
@@ -1344,7 +869,11 @@ std::string position_header(const GameSource& source)
     return header;
 }
 
-bool has_saved_positions(const GameSource& source)
+}
+
+fs::path detail::position_file(const GameSource& source) { return source.path / "positions.idx"; }
+
+bool detail::has_saved_positions(const GameSource& source)
 {
     std::error_code error;
     const auto size = fs::file_size(position_file(source), error);
@@ -1358,6 +887,8 @@ bool has_saved_positions(const GameSource& source)
         return false;
     }
 }
+
+namespace {
 
 void sign_games(const GameSource& source, std::uint64_t start, std::span<Signature> signatures,
     std::stop_token stop, const SortObserver& observer)
@@ -1389,7 +920,7 @@ void sign_games(const GameSource& source, std::uint64_t start, std::span<Signatu
 void save_positions(const GameSource& source, std::stop_token stop, const SortObserver& observer)
 {
     const auto target = position_file(source);
-    const FileLock lock(source.path / "positions.lock");
+    const FileLock lock(source.path / "positions.lock", "another program is building this index");
     if (has_saved_positions(source)) return;
     const auto staging = source.path / "positions.pending";
     try {
@@ -1788,7 +1319,7 @@ std::expected<std::uint64_t, std::string> import_pgn(
         if (!destination.has_filename()) {
             throw std::runtime_error("give the destination database directory a name");
         }
-        DatabaseWriter database(destination);
+        DatabaseWriter database(destination, Durability::cached);
         std::stop_source internal_stop;
         std::stop_callback forward_stop(stop, [&internal_stop] { internal_stop.request_stop(); });
         const auto work_stop = internal_stop.get_token();
@@ -1979,9 +1510,10 @@ std::expected<std::uint64_t, std::string> export_pgn(const fs::path& database, s
 }
 
 std::expected<std::uint64_t, std::string> export_databases(
-    std::span<const fs::path> sources, const fs::path& destination, std::stop_token stop)
+    std::span<const fs::path> sources, const fs::path& destination, std::stop_token stop, bool flush)
 {
     auto staging = destination;
+    std::optional<FileLock> lock;
     bool created = false;
     try {
         if (sources.empty()) {
@@ -1990,8 +1522,9 @@ std::expected<std::uint64_t, std::string> export_databases(
         if (fs::exists(destination)) {
             throw std::runtime_error("destination already exists");
         }
-        std::random_device random;
-        staging = destination.parent_path() / (".homebase-export-" + std::to_string(random()) + "-" + std::to_string(random()));
+        staging = with_suffix(destination, ".homebase-export");
+        lock.emplace(with_suffix(staging, ".lock"), "another export to this file is running");
+        fs::remove(staging); // An interrupted export left it.
         auto file = create_file(staging);
         created = true;
         std::uint64_t count = 0;
@@ -2003,6 +1536,7 @@ std::expected<std::uint64_t, std::string> export_databases(
             count += *result;
         }
         file.close();
+        if (flush) flush_file(staging);
         if (stop.stop_requested()) {
             throw std::runtime_error("export cancelled");
         }

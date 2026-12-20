@@ -38,6 +38,12 @@
 #include <QTableView>
 #include <QUrl>
 
+#ifdef Q_OS_WIN
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
 namespace {
 
 using Window = ocdb::WorkspaceViewModel::Window;
@@ -77,9 +83,34 @@ ocdb::ui::Workspace::Workspace(WorkspaceViewModel& viewModel)
     connect(&viewModel_, &WorkspaceViewModel::boardReplacementRequested, this, [this] {
         viewModel_.resolveBoardReplacement(confirmDiscardBoardEdits());
     });
+    // Windows is shutting down, or Setup replaces this version. There is no time for a question.
+    connect(qApp, &QGuiApplication::commitDataRequest, this, [this] {
+        if (auto* source = sourceModel()) source->commit();
+        viewModel_.keepSession();
+        ending_ = true;
+    }, Qt::DirectConnection);
+    qApp->installNativeEventFilter(this);
 }
 
-ocdb::ui::Workspace::~Workspace() = default;
+ocdb::ui::Workspace::~Workspace()
+{
+    qApp->removeNativeEventFilter(this);
+}
+
+bool ocdb::ui::Workspace::nativeEventFilter(const QByteArray&, void* message, qintptr*)
+{
+#ifdef Q_OS_WIN
+    // Another program stopped the shutdown, so this session ends normally later. Qt has no signal for it.
+    const auto* event = static_cast<const MSG*>(message);
+    if (event->message == WM_ENDSESSION && event->wParam == FALSE) {
+        ending_ = false;
+        viewModel_.session().setKept(false);
+    }
+#else
+    Q_UNUSED(message);
+#endif
+    return false;
+}
 
 void ocdb::ui::Workspace::addFileCommands(QMenu& file)
 {
@@ -125,6 +156,7 @@ bool ocdb::ui::Workspace::confirmDiscardBoardEdits()
 
 bool ocdb::ui::Workspace::eventFilter(QObject* target, QEvent* event)
 {
+    if (ending_) return QObject::eventFilter(target, event); // The edits stay in the session folder.
     if (event->type() == QEvent::Close && target == windows_.at(index(Window::Board)).get()) {
         if (!confirmDiscardBoardEdits()) {
             event->ignore();
@@ -255,6 +287,12 @@ void ocdb::ui::Workspace::addImportMenu(QMainWindow& window)
         fileMenu->addSeparator();
         fileMenu->addAction(tr("Remove from List"))->setObjectName(QStringLiteral("forgetDatabase"));
         fileMenu->addAction(tr("Delete Database…"))->setObjectName(QStringLiteral("deleteDatabase"));
+        addSessionCommands(window);
+        auto* maintenance = new QMenu(tr("&Database"), &window);
+        maintenance->setObjectName(QStringLiteral("databaseCommands"));
+        maintenance->addAction(tr("&Check Database"))->setObjectName(QStringLiteral("checkDatabase"));
+        maintenance->addAction(tr("C&ompact Database"))->setObjectName(QStringLiteral("compactDatabase"));
+        maintenance->addAction(tr("Copy &Readable Games…"))->setObjectName(QStringLiteral("copyReadableGames"));
     }
     addFileCommands(*fileMenu);
     using Encoding = WorkspaceViewModel::PgnTextEncoding;
@@ -322,11 +360,41 @@ void ocdb::ui::Workspace::addImportMenu(QMainWindow& window)
     refresh();
 }
 
+// Commands of the message about work from an earlier session.
+void ocdb::ui::Workspace::addSessionCommands(QMainWindow& window)
+{
+    auto* restore = new QAction(tr("Restore Work"), &window);
+    restore->setObjectName(QStringLiteral("restoreSession"));
+    connect(restore, &QAction::triggered, &window, [this, parent = &window] {
+        const auto& board = viewModel_.boardGame();
+        const auto* source = sourceModel();
+        if (board.modified() || board.saving() || board.restoring() || (source && (source->busy() || source->modified()))) {
+            parent->statusBar()->showMessage(tr("Save or discard the current changes on the Board and in PGN Source first."), 10000);
+            return;
+        }
+        viewModel_.restoreEarlierSession();
+    });
+    auto* discard = new QAction(tr("Discard Work…"), &window);
+    discard->setObjectName(QStringLiteral("discardSession"));
+    connect(discard, &QAction::triggered, &window, [this, parent = &window] {
+        QMessageBox decision(QMessageBox::Question, tr("Discard unsaved work?"),
+            tr("%1\n\nIt cannot be restored afterwards.").arg(viewModel_.earlierSession()), QMessageBox::NoButton, parent);
+        decision.setTextFormat(Qt::PlainText);
+        auto* confirm = decision.addButton(tr("Discard Work"), QMessageBox::DestructiveRole);
+        auto* cancel = decision.addButton(QMessageBox::Cancel);
+        decision.setDefaultButton(cancel);
+        decision.setEscapeButton(cancel);
+        decision.exec();
+        if (decision.clickedButton() == confirm) viewModel_.discardEarlierSession();
+    });
+}
+
 bool ocdb::ui::Workspace::smokeTest()
 {
     auto* databases = windows_.at(index(Window::Databases)).get();
     if (!databases || !databases->isVisible() || !databases->centralWidget() ||
-        !databases->findChild<QAction*>(QStringLiteral("importPgn")) || !databases->findChild<QAction*>(QStringLiteral("openDatabase"))) {
+        !databases->findChild<QAction*>(QStringLiteral("importPgn")) || !databases->findChild<QAction*>(QStringLiteral("openDatabase")) ||
+        !databases->findChild<QAction*>(QStringLiteral("checkDatabase")) || !databases->findChild<QAction*>(QStringLiteral("compactDatabase"))) {
         return false;
     }
     for (const auto& info : windowInfo) {

@@ -68,7 +68,7 @@ void PolyglotProcess::build(const QString& executable, const QString& pgn, const
         return;
     }
     destination_ = QFileInfo(output).absoluteFilePath();
-    staging_ = std::make_unique<QTemporaryDir>(QFileInfo(output).absoluteDir().filePath(QStringLiteral(".homebase-book-XXXXXX")));
+    staging_ = std::make_unique<StagingFolder>(output, QStringLiteral(".homebase-book-"));
     if (!staging_->isValid()) {
         complete(false, tr("Could not create staging beside the output book."));
         return;
