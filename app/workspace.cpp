@@ -324,7 +324,8 @@ bool ocdb::ui::Workspace::smokeTest()
             auto* table = opened->findChild<QTableView*>(QStringLiteral("gameTable"));
             auto* columns = opened->findChild<QPushButton*>(QStringLiteral("gameColumns"));
             auto* tabs = opened->findChild<QTabWidget*>(QStringLiteral("databaseTabs"));
-            if (!table || table->model()->columnCount() < 40 || !columns || !columns->menu() || !tabs || tabs->count() != 3 ||
+            if (!table || table->model()->columnCount() < 40 || !columns || !columns->menu() || !tabs || tabs->count() != 4 ||
+                !opened->findChild<QTableView*>(QStringLiteral("ratingsTable")) || !opened->findChild<QAction*>(QStringLiteral("calculateRatings")) ||
                 !opened->findChild<QTableView*>(QStringLiteral("playersTable")) ||
                 !opened->findChild<QTableView*>(QStringLiteral("tournamentsTable")) ||
                 !opened->findChild<QWidget*>(QStringLiteral("previewChessBoard"))) {

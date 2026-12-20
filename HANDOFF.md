@@ -238,4 +238,30 @@ The first two runs left out the same 215 unreadable games. The time is pgn-extra
 
 Debug and Release passed all six checks, including the pgn-extract integration test with `OCDB_TEST_PGN_EXTRACT` set, and headless Release passed all three. `HomebaseSetup.exe` in the project root upgraded `D:\Homebase` to 0.14.0. The installed app passed its native smoke check with the Qt SDK off `PATH` and launched from Start.
 
-Phase 7 continues with the Ordo integration, notation views and crosstables. The PGN source workspace described in `docs/architecture.md` has no phase yet.
+## 0.15.0 Ratings
+
+The Ratings tab in the Database window rates the listed games with Ordo, so the Games filter selects what is rated. It supports an average or a fixed player, a minimum number of games, error margins from simulations, and CSV export.
+
+Checks with Ordo 1.0 and 1.2.6 found these behaviors, which the integration handles:
+
+- Ordo needs every player connected to every other through losses and draws. The core finds the largest such group and the tab states what was left out. The core test compares the group with an exhaustive search on random results.
+- Ordo 1.0 refuses the connected Super Cuba group as not well connected, and 1.2.6 accepts it. With `-G`, 1.0 gives the same ratings as 1.2.6 for all 16,518 players, so `-G` is always set.
+- For each simulation, Ordo draws results again until they connect the players. With many players of one to three games this rarely succeeds. Ten simulations of 21,270 games between 1,937 players did not finish in 100 s. The same event limited to players with 20 games took 6.3 s for 100 simulations. Simulations are therefore off by default, and the minimum number of games applies to the calculation.
+
+Single Release runs on the 16-thread Windows workstation with Ordo 1.2.6:
+
+| Games | Minimum games | Rated | Ratings | Simulations |
+| --- | ---: | --- | ---: | ---: |
+| Super Cuba, 228,707 | 1 | 16,518 players, 210,245 games | 33.5 s | 100: stopped after 560 s |
+| Super Cuba | 20 | 2,736 players, 139,615 games | 6.9 s | 100: 111 s |
+| Super Cuba, event "Capablanca in Memoriam" | 10 | 177 players, 1,726 games | 0.1 s | 1,000: 9.6 s |
+| TWIC, 3,634,715 | 50 | 14,160 players, 2,532,123 games | 79.6 s | |
+| TWIC | 1 | 96,509 players, 3,574,305 games | stopped after 40 min | |
+
+Homebase's own part is small. Collecting the results and finding the group took 0.13 s for Super Cuba and 0.65 s for TWIC. The rest is Ordo's time. The GUI thread was never blocked for more than 38 ms. The TWIC database holds only the names and results of `twic_collection.pgn`, and the TWIC times are from the command line.
+
+Debug and Release passed all six checks, including the Ordo and pgn-extract integration tests with `OCDB_TEST_ORDO` and `OCDB_TEST_PGN_EXTRACT` set, and headless Release passed all three. The Ordo test passed with both 1.0 and 1.2.6. `HomebaseSetup.exe` in the project root upgraded `D:\Homebase` to 0.15.0. The installed app passed its native smoke check with the Qt SDK off `PATH` and launched from Start. The Ratings tab was checked in offscreen renders and by tests, not by hand in the installed app.
+
+Ordo is not in the installer. `--show-all-windows` now opens PGN Tools too.
+
+Phase 7 continues with notation views and crosstables. The PGN source workspace described in `docs/architecture.md` has no phase yet.

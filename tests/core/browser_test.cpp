@@ -3,6 +3,7 @@
 #include <chesscore/game_preview.hpp>
 #include <chesscore/opening_tree.hpp>
 #include <chesscore/player_names.hpp>
+#include <chesscore/rating_pool.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -555,4 +556,100 @@ TEST_CASE("Exact positions distinguish rights, legal en passant, side to move an
     CHECK(find(castle + "b K - 0 1").matches.empty());
     CHECK(find(castle + "w K - 0 1").matches == chesscore::GameSelection{1});
     CHECK(find(castle + "w H - 0 1", true).matches == chesscore::GameSelection{2});
+}
+
+TEST_CASE("A rating pool keeps the largest group of players whose results can be compared")
+{
+    Fixture fixture;
+    const auto game = [](std::string white, std::string black, std::string result) {
+        return "[White \"" + white + "\"]\n[Black \"" + black + "\"]\n[Result \"" + result + "\"]\n\n1.e4 " + result + "\n\n";
+    };
+
+    SECTION("Named cases")
+    {
+        const auto first = fixture.import("one.ocdb", game("M\xc3\xbcller", "Smith", "1-0") + game("Smith", "Jones", "1/2-1/2")
+            + game("Jones", "M\xc3\xbcller", "1-0") + game("Unbeaten", "Smith", "1-0") + game("Jones", "Winless", "1-0"), 5);
+        const auto second = fixture.import("two.ocdb", game("Far", "Away", "1/2-1/2") + game("Smith", "Jones", "*")
+            + game("?", "Smith", "1-0") + game("Smith", "Smith", "1-0") + game("Smith", "M\xc3\xbcller", "1-0"), 5);
+        const std::array sources{first, second};
+        const auto pool = chesscore::build_rating_pool(sources).value();
+        REQUIRE(pool.players.size() == 3);
+        CHECK(pool.players[0].name == "M\xc3\xbcller");
+        CHECK(pool.players[0].wins == 1);
+        CHECK(pool.players[0].losses == 2);
+        CHECK(pool.players[1].wins == 1);
+        CHECK(pool.players[1].draws == 1);
+        CHECK(pool.players[1].losses == 1);
+        CHECK(pool.games.size() == 4);
+        CHECK(pool.unfinished == 1);
+        CHECK(pool.unnamed == 2);
+        CHECK(pool.other_players == 4);
+        CHECK(pool.other_games == 3);
+
+        const auto file = fixture.path / "games.pgn";
+        REQUIRE(chesscore::write_rating_games(pool, file));
+        std::ifstream input(file, std::ios::binary);
+        const std::string text{std::istreambuf_iterator<char>(input), {}};
+        CHECK(text.starts_with("[White \"0\"]\n[Black \"1\"]\n[Result \"1-0\"]\n\n1-0\n\n[White \"1\"]"));
+
+        // Only the selected games count.
+        const chesscore::GameSelection selection{1, 3};
+        const auto drawn = chesscore::build_rating_pool(sources, &selection).value();
+        CHECK(drawn.players.size() == 2);
+        CHECK(drawn.other_players == 1);
+        const chesscore::GameSelection decisive{0};
+        const auto none = chesscore::build_rating_pool(sources, &decisive).value();
+        CHECK(none.players.empty());
+        CHECK(none.other_games == 1);
+        std::stop_source stop;
+        stop.request_stop();
+        CHECK_FALSE(chesscore::build_rating_pool(sources, nullptr, 1, stop.get_token()));
+    }
+
+    SECTION("Random results match an exhaustive search")
+    {
+        std::mt19937 random(7);
+        for (int round = 0; round < 30; ++round) {
+            constexpr std::size_t players = 24;
+            std::array<std::array<bool, players>, players> reach{};
+            std::vector<std::array<std::size_t, 2>> pairs;
+            std::string text;
+            const auto count = 12 + random() % 40;
+            for (std::size_t i = 0; i < count; ++i) {
+                const std::size_t white = random() % players, black = (white + 1 + random() % (players - 1)) % players;
+                const auto result = random() % 5;
+                if (result != 0) reach[black][white] = true;
+                if (result != 1 && result != 2) reach[white][black] = true;
+                pairs.push_back({white, black});
+                text += game("P" + std::to_string(white), "P" + std::to_string(black),
+                    result == 0 ? "0-1" : result <= 2 ? "1-0" : "1/2-1/2");
+            }
+            for (std::size_t k = 0; k < players; ++k)
+                for (std::size_t i = 0; i < players; ++i)
+                    for (std::size_t j = 0; j < players; ++j)
+                        if (reach[i][k] && reach[k][j]) reach[i][j] = true;
+            std::size_t largest = 0;
+            for (std::size_t i = 0; i < players; ++i) {
+                largest = std::max(largest, static_cast<std::size_t>(std::ranges::count_if(pairs, [&](const auto& pair) {
+                    return reach[i][pair[0]] && reach[pair[0]][i] && reach[i][pair[1]] && reach[pair[1]][i];
+                })));
+            }
+            const std::array sources{fixture.import(("random-" + std::to_string(round) + ".ocdb").c_str(), text, count)};
+            const auto pool = chesscore::build_rating_pool(sources).value();
+            CHECK(pool.games.size() == largest);
+            CHECK(pool.games.size() + pool.other_games == count);
+
+            // A minimum number of games holds inside the group that remains, which is still one group.
+            const auto limited = chesscore::build_rating_pool(sources, nullptr, 3).value();
+            CHECK(limited.games.size() + limited.other_games == count);
+            CHECK(std::ranges::all_of(limited.players, [](const auto& player) { return player.wins + player.draws + player.losses >= 3; }));
+            if (limited.games.empty()) continue;
+            std::string again;
+            for (const auto& rated : limited.games)
+                again += game(limited.players[rated.white].name, limited.players[rated.black].name,
+                    rated.result == chesscore::RatedResult::draw ? "1/2-1/2" : rated.result == chesscore::RatedResult::white_win ? "1-0" : "0-1");
+            const std::array rest{fixture.import(("limited-" + std::to_string(round) + ".ocdb").c_str(), again, limited.games.size())};
+            CHECK(chesscore::build_rating_pool(rest).value().games.size() == limited.games.size());
+        }
+    }
 }

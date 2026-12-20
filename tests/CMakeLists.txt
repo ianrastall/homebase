@@ -12,7 +12,7 @@ add_test(NAME cli.version COMMAND cli --version)
 set_tests_properties(cli.version PROPERTIES PASS_REGULAR_EXPRESSION "ocdb-cli ${PROJECT_VERSION}")
 
 if(TITANIA_BUILD_GUI)
-    add_executable(viewmodel_tests viewmodels/workspace_test.cpp viewmodels/stockfish_test.cpp viewmodels/tournament_test.cpp viewmodels/syzygy_test.cpp viewmodels/pgn_extract_test.cpp)
+    add_executable(viewmodel_tests viewmodels/workspace_test.cpp viewmodels/stockfish_test.cpp viewmodels/tournament_test.cpp viewmodels/syzygy_test.cpp viewmodels/pgn_extract_test.cpp viewmodels/ratings_test.cpp)
     add_dependencies(viewmodel_tests app_player_names)
     target_link_libraries(viewmodel_tests PRIVATE viewmodels services chesscore Catch2::Catch2)
     titania_set_warnings(viewmodel_tests)

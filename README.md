@@ -84,6 +84,18 @@ Add PGN files or `.ocdb` databases, set the options, and select **Write Output**
 
 pgn-extract leaves out games it cannot read, for example when a move is illegal. The result shows how many games were left out, and `<name>-report.txt` lists the problems with their line numbers. When you split, both extra files are in the output folder. Cancelling, a failure, or a full disk leaves no output.
 
+## Player ratings
+
+Open the **Ratings** tab in the Database window and select **Calculate Ratings** to rate the players with Ordo. It uses the games that the Games tab lists, so filter there first to rate a single event or year. Homebase looks for `ordo.exe` or `ordo-win64.exe` in its `tools` folder and on `PATH`. Otherwise use **Choose Ordo…** once. Versions 1.0 and 1.2.6 are tested. [Ordo](https://github.com/michiguel/Ordo)
+
+- **Average rating** sets the average of all rated players. With a **Fixed player**, that player gets this rating instead and everyone else is placed around it.
+- **Minimum games** leaves out players with fewer games. Raise it for large databases. Ratings from a few games are unreliable, and they make the calculation slow.
+- **Simulations** estimates the error margins. The ratings appear first and can be used while the simulations run. Simulations can take hours when many players have only a few games.
+
+Ratings can only compare players whose results connect them. Homebase rates the largest group in which every player can be reached from every other through losses and draws. Players who won or lost all their games are outside it. The text below the table states how many players and games were left out.
+
+Double-click a player to list their games. **Export Ratings as CSV…** saves the table in its current order. Ratings count each spelling of a name as a separate player, so normalize player names first if the database mixes spellings.
+
 ## Normalize player names
 
 In **Players** or **Tools**, select **Normalize Player Names** and choose where to save the new `.ocdb` database. Homebase automatically uses the bundled Scid spelling list to update matching White and Black tags in the current database or Clipbase. It opens the new copy when the job completes and preserves the original.

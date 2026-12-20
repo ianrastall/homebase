@@ -47,6 +47,7 @@ int main(int argc, char* argv[])
         viewModel.openWindow(Window::Board);
         viewModel.openWindow(Window::EngineTournaments);
         viewModel.openWindow(Window::OpeningBooks);
+        viewModel.openWindow(Window::PgnTools);
     }
     if (arguments.isSet(smokeTest)) {
         QTimer::singleShot(0, &app, [&] { app.exit(workspace.smokeTest() ? 0 : 1); });

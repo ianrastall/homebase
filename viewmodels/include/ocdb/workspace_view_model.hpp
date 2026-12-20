@@ -16,6 +16,8 @@ namespace ocdb {
 class GameCatalogViewModel;
 class GamePreviewViewModel;
 class OpeningTreeViewModel;
+class RatingsViewModel;
+struct RatingOptions;
 
 struct GameTableColumn {
     QString tag;
@@ -47,7 +49,10 @@ public:
     [[nodiscard]] GamePreviewViewModel& gamePreview() const { return *preview_; }
     [[nodiscard]] GamePreviewViewModel& boardGame() const { return *boardGame_; }
     [[nodiscard]] OpeningTreeViewModel& openingTree() const { return *openingTree_; }
+    [[nodiscard]] RatingsViewModel& ratings() const { return *ratings_; }
     [[nodiscard]] bool canProcessPlayerNames() const;
+    // Rates the games that the Games tab lists, after its filter.
+    void calculateRatings(const RatingOptions& options);
     void queueTournamentGames(const QString& run, const QByteArray& pgn, int games);
     static constexpr quint64 pageSize = 200;
 
@@ -127,6 +132,7 @@ private:
     std::unique_ptr<GamePreviewViewModel> preview_;
     std::unique_ptr<GamePreviewViewModel> boardGame_;
     std::unique_ptr<OpeningTreeViewModel> openingTree_;
+    std::unique_ptr<RatingsViewModel> ratings_;
     QString deletingDatabase_;
     bool importing_ = false;
     std::jthread pageWorker_;

@@ -6,13 +6,11 @@
 #include <QFileInfo>
 #include <QLocale>
 #include <QSettings>
-#include <QStandardPaths>
 
 namespace ocdb {
 namespace {
 
 const auto executableSetting = QStringLiteral("tools/pgnExtract");
-const auto executableName = QStringLiteral("pgn-extract.exe");
 
 QString games(quint64 count)
 {
@@ -22,11 +20,10 @@ QString games(quint64 count)
 }
 
 PgnExtractViewModel::PgnExtractViewModel(QObject* parent, const QString& executable)
-    : QObject(parent), executable_(executable)
+    : QObject(parent)
 {
-    if (executable_.isEmpty()) executable_ = QSettings().value(executableSetting).toString();
-    if (!QFileInfo(executable_).isFile()) executable_ = services::bundledToolsDirectory().filePath(executableName);
-    if (!QFileInfo(executable_).isFile()) executable_ = QStandardPaths::findExecutable(executableName);
+    executable_ = services::findTool(executable.isEmpty() ? QSettings().value(executableSetting).toString() : executable,
+        {QStringLiteral("pgn-extract.exe")});
     status_ = executable_.isEmpty() ? tr("Choose pgn-extract.exe to start.") : tr("Add PGN files or databases.");
     connect(&process_, &services::PgnExtractProcess::progress, this, [this](const QString& phase, quint64 count) {
         status_ = count ? tr("%1 %2").arg(phase, games(count)) : phase;

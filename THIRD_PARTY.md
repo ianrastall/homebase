@@ -27,6 +27,8 @@ The Opening Books window can run a separately supplied Polyglot executable to cr
 
 The PGN Tools window runs a separately supplied pgn-extract executable by David J. Barnes, under GPL-3.0-or-later. The installer does not include it. [pgn-extract source and documentation](https://www.cs.kent.ac.uk/people/staff/djb/pgn-extract/).
 
+The Ratings tab runs a separately supplied Ordo executable by Miguel A. Ballicora, under GPL-3.0-or-later. The installer does not include it. [Ordo source and documentation](https://github.com/michiguel/Ordo).
+
 The build patches ADS 4.5.0's Windows version resource generator to read metadata from the ADS checkout. The patch lives in `titania-ui/cmake/FixAdsVersioning.cmake`.
 
 `titania-ui` (The Unlicense) supplies the theme, Settings, About, docking styles, build conventions and installer tooling, pinned by tag in `CMakeLists.txt`.

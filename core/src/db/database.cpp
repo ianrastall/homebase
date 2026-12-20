@@ -5,6 +5,7 @@
 #include <chesscore/game_table.hpp>
 
 #include "catalog_builder.hpp"
+#include "rating_builder.hpp"
 #include "game_record.hpp"
 #include "game/board_position.hpp"
 #include "game/game_columns.hpp"
@@ -1246,6 +1247,31 @@ std::expected<GameCatalog, std::string> build_game_catalog(std::span<const GameS
         auto builder = std::move(slices.front());
         for (std::size_t i = 1; i < slices.size(); ++i) builder.merge(std::move(slices[i]), stop);
         return builder.finish(stop);
+    } catch (const std::exception& error) {
+        return std::unexpected(error.what());
+    }
+}
+
+std::expected<RatingPool, std::string> build_rating_pool(std::span<const GameSource> sources,
+    const GameSelection* selection, std::uint32_t minimum_games, std::stop_token stop, const SortObserver& observer)
+{
+    try {
+        const auto offsets = source_offsets(sources);
+        const auto total = selection ? selection->size() : offsets.back();
+        std::vector<RatingBuilder> slices(scan_count(total));
+        parallel_scan(total, slices.size(), stop, observer,
+            [&](std::size_t slice, std::uint64_t first, std::uint64_t last, auto& scanned, std::stop_token work_stop) {
+                HeaderProjection projection;
+                const auto visit = [&](std::uint64_t, std::string_view body) { slices[slice].add(projection.catalog_headers(body)); };
+                if (selection) scan_rows(sources, offsets, first, last, selection, scanned, work_stop, visit);
+                else scan_rows(sources, offsets, first, last, nullptr, scanned, work_stop, visit);
+            });
+        if (observer) observer(total, total);
+        if (slices.empty()) return RatingPool{};
+        auto builder = std::move(slices.front());
+        for (std::size_t i = 1; i < slices.size(); ++i) builder.merge(std::move(slices[i]), stop);
+        if (stop.stop_requested()) throw std::runtime_error("rating pool cancelled");
+        return builder.finish(minimum_games, stop);
     } catch (const std::exception& error) {
         return std::unexpected(error.what());
     }

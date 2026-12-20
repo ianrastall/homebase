@@ -8,6 +8,7 @@
 #include "board_syzygy_pane.hpp"
 #include "chessboard_widget.hpp"
 #include "pgn_extract_pane.hpp"
+#include "ratings_pane.hpp"
 #include "tournament_panes.hpp"
 #include "catalog_pane.hpp"
 #include "game_preview_pane.hpp"
@@ -578,6 +579,9 @@ void buildDatabase(ads::CDockManager& manager, QMainWindow& window, ocdb::Worksp
     tabs->addTab(games, QObject::tr("Games"));
     tabs->addTab(ocdb::ui::makeCatalogPane(viewModel, Section::Players, nameTemplate, normalize), QObject::tr("Players"));
     tabs->addTab(ocdb::ui::makeCatalogPane(viewModel, Section::Tournaments), QObject::tr("Tournaments"));
+    auto* ratingCommands = new QMenu(QObject::tr("&Ratings"), &window);
+    ratingCommands->setObjectName(QStringLiteral("ratingCommands"));
+    tabs->addTab(ocdb::ui::makeRatingsPane(viewModel, *ratingCommands), QObject::tr("Ratings"));
     manager.setCentralWidget(dock(manager, "databaseContents", QObject::tr("Database"), tabs));
 
     auto* preview = new QWidget;
@@ -613,7 +617,7 @@ void buildDatabase(ads::CDockManager& manager, QMainWindow& window, ocdb::Worksp
             previewDock->toggleView(false);
             toggle->setEnabled(false);
         }
-        viewModel.catalog().setActive(tab != 0);
+        viewModel.catalog().setActive(tab == 1 || tab == 2);
         updatePreview();
     });
     QObject::connect(&viewModel, &ocdb::WorkspaceViewModel::gameTableRequested, tabs, [tabs] { tabs->setCurrentIndex(0); });
@@ -791,6 +795,7 @@ void ocdb::ui::buildWindow(QMainWindow& window, WorkspaceViewModel::Window kind,
         QObject::connect(table->selectionModel(), &QItemSelectionModel::currentChanged, open, refresh);
         QObject::connect(table->model(), &QAbstractItemModel::modelReset, open, refresh);
         QObject::connect(open, &QAction::triggered, table, [table, &viewModel] { viewModel.openGameOnBoard(table->currentIndex().row()); });
+        window.menuBar()->addMenu(window.findChild<QMenu*>(QStringLiteral("ratingCommands")));
         refresh();
     } else if (kind == Window::Board) {
         auto& model = viewModel.boardGame();

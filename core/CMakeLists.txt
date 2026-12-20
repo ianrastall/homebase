@@ -1,4 +1,4 @@
-add_library(chesscore STATIC src/version.cpp src/db/database.cpp src/db/catalog_builder.cpp src/db/player_names.cpp src/pgn/pgn.cpp src/game/game.cpp
+add_library(chesscore STATIC src/version.cpp src/db/database.cpp src/db/catalog_builder.cpp src/db/rating_builder.cpp src/db/player_names.cpp src/pgn/pgn.cpp src/game/game.cpp
     src/game/game_columns.cpp src/game/game_editor.cpp src/game/uci.cpp src/game/syzygy.cpp src/book/polyglot.cpp)
 add_library(fathom STATIC third_party/fathom/tbprobe.c)
 set_source_files_properties(third_party/fathom/tbprobe.c PROPERTIES LANGUAGE CXX)
